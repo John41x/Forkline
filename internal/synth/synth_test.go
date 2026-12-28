@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json/v2"
+	"io"
 	"math"
 	"slices"
 	"testing"
@@ -247,5 +248,28 @@ func BenchmarkNext(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		g.Next()
+	}
+}
+
+func TestSourceStopsAfterItsRecords(t *testing.T) {
+	cfg := Config{Seed: 3, FaultRate: 0.2}
+	g, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewSource(cfg, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 100 {
+		got, err := s.Next(t.Context())
+		if want := g.Next().JSON; err != nil || string(got) != string(want) {
+			t.Fatalf("record %d = %s, err = %v; want %s", i, got, err, want)
+		}
+	}
+	for range 2 {
+		if got, err := s.Next(t.Context()); got != nil || err != io.EOF {
+			t.Fatalf("after the end: %s, %v; want io.EOF", got, err)
+		}
 	}
 }

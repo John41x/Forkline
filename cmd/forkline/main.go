@@ -14,23 +14,26 @@ import (
 
 	"github.com/John41x/Forkline/internal/api"
 	"github.com/John41x/Forkline/internal/catalog"
+	"github.com/John41x/Forkline/internal/ingest"
+	"github.com/John41x/Forkline/internal/store"
 )
 
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8080", "listen address")
+	dataDir := flag.String("data", "data", "directory for data files")
 	flag.Parse()
 	databaseURL := os.Getenv("FORKLINE_DATABASE_URL")
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := run(ctx, *addr, databaseURL); err != nil {
+	if err := run(ctx, *addr, *dataDir, databaseURL); err != nil {
 		slog.Error("forkline exited", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, addr, databaseURL string) error {
+func run(ctx context.Context, addr, dataDir, databaseURL string) error {
 	if databaseURL == "" {
 		return errors.New("FORKLINE_DATABASE_URL is not set")
 	}
@@ -44,10 +47,19 @@ func run(ctx context.Context, addr, databaseURL string) error {
 	}
 	defer cat.Close()
 
+	files, err := store.Open(dataDir)
+	if err != nil {
+		return fmt.Errorf("open data directory: %w", err)
+	}
+	// Loads stop on the same signal as the server. Close waits for them, and as the later
+	// defer it runs before the catalog closes.
+	loader := ingest.NewLoader(ctx, cat, files, ingest.Config{})
+	defer loader.Close()
+
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", addr, err)
 	}
 	slog.Info("listening", "addr", ln.Addr().String())
-	return api.Serve(ctx, ln, api.Handler(cat))
+	return api.Serve(ctx, ln, api.Handler(cat, loader))
 }

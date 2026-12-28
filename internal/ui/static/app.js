@@ -32,12 +32,17 @@ const postJSON = (path, body) => request(path, {
 const HISTORY_LIMIT = 50; // Matches the server.
 
 let products = [];
+let loads = [];
 // Open histories by branch key. They outlive the elements that show them.
 const histories = new Map();
 // "New branch" forms by product. The same elements are reused on every render,
 // so a half-typed name survives an update.
 const branchForms = new Map();
+// The same goes for the contract and load forms.
+const contractForms = new Map();
+const loadForms = new Map();
 let rendered = "";
+let renderedLoads = "";
 
 const historyKey = (product, branch) => JSON.stringify([product, branch]);
 
@@ -164,23 +169,230 @@ function newBranchForm(product) {
     }
   });
 
-  const view = el("details", undefined, "new-branch");
+  const view = el("details", undefined, "panel");
   view.append(el("summary", "New branch"), form, message);
   return { view, from };
+}
+
+// Rebuilding would close an open list, so do it only when the branches change.
+function setBranches(select, names, extra = []) {
+  const values = [...names, ...extra];
+  if (JSON.stringify([...select.options].map((option) => option.value)) === JSON.stringify(values)) return;
+  const chosen = select.value;
+  select.replaceChildren(...values.map((name) => new Option(name || "nothing (empty)", name)));
+  select.value = names.includes(chosen) ? chosen : names[0] ?? "";
 }
 
 function branchForm(product) {
   if (!branchForms.has(product.name)) branchForms.set(product.name, newBranchForm(product.name));
   const { view, from } = branchForms.get(product.name);
-  const names = product.branches.map((branch) => branch.name);
-  const chosen = from.value;
-  const options = [...names, ""];
-  // Rebuilding would close an open list, so do it only when the branches change.
-  if (JSON.stringify([...from.options].map((option) => option.value)) !== JSON.stringify(options)) {
-    from.replaceChildren(...options.map((name) => new Option(name || "nothing (empty)", name)));
-    from.value = names.includes(chosen) ? chosen : names[0] ?? "";
-  }
+  setBranches(from, product.branches.map((branch) => branch.name), [""]);
   return view;
+}
+
+const pretty = (contract) => JSON.stringify(contract, null, 2);
+
+function newContractForm(product) {
+  const path = `/v1/products/${encodeURIComponent(product)}/contract`;
+  const summary = el("summary");
+  const text = el("textarea");
+  text.rows = 14;
+  text.spellcheck = false;
+  text.autocomplete = "off";
+  const save = el("button", "Save contract");
+  const example = el("button", "Use the shipment example", "toggle");
+  example.type = "button";
+  const message = el("p");
+  message.setAttribute("role", "status");
+  const say = (words, className = "") => {
+    message.textContent = words;
+    message.className = className;
+  };
+
+  const label = el("label", "Contract JSON");
+  label.append(text);
+  const buttons = el("div", undefined, "buttons");
+  buttons.append(save, example);
+  const form = el("form");
+  form.append(label, buttons);
+  const view = el("details", undefined, "panel");
+  view.append(summary, form, message);
+
+  // id is the product's current contract, shown is the one the text came from.
+  const state = { view, summary, text, id: null, shown: null, edited: false };
+
+  state.load = async () => {
+    if (!view.open || state.edited || state.id === null || state.id === state.shown) return;
+    try {
+      const version = await request(path);
+      // The user may have typed, or saved a newer one, while this was on its way.
+      if (state.edited || version.id < state.shown) return;
+      text.value = pretty(version.contract);
+      state.shown = version.id;
+      say("");
+    } catch (err) {
+      say(`Could not load the contract: ${err.message}`, "error");
+    }
+  };
+  view.addEventListener("toggle", state.load);
+  text.addEventListener("input", () => {
+    state.edited = true;
+    say("");
+  });
+
+  example.addEventListener("click", async () => {
+    example.disabled = true;
+    try {
+      text.value = pretty(await request("/v1/examples/shipment-contract"));
+      state.edited = true;
+      say("Example filled in. It is not saved yet.");
+    } catch (err) {
+      say(err.message, "error");
+    } finally {
+      example.disabled = false;
+    }
+  });
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    save.disabled = true;
+    say("");
+    try {
+      const sent = text.value;
+      const version = await request(path, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: sent,
+      });
+      state.shown = version.id;
+      if (text.value === sent) {
+        text.value = pretty(version.contract);
+        state.edited = false;
+      }
+      say(`Saved as contract ${version.id}.`, "ok");
+      await refresh();
+    } catch (err) {
+      say(err.message, "error");
+    } finally {
+      save.disabled = false;
+    }
+  });
+
+  return state;
+}
+
+function contractForm(product) {
+  if (!contractForms.has(product.name)) contractForms.set(product.name, newContractForm(product.name));
+  const form = contractForms.get(product.name);
+  form.id = product.contract_id;
+  form.summary.textContent = form.id === null ? "Contract (none yet)" : `Contract ${form.id}`;
+  form.load();
+  return form.view;
+}
+
+function numberInput(value, min, max, step = "1") {
+  const input = el("input");
+  input.type = "number";
+  input.required = true;
+  input.min = min;
+  if (max !== undefined) input.max = max;
+  input.step = step;
+  input.value = value;
+  return input;
+}
+
+function labelled(text, control) {
+  const label = el("label", text);
+  label.append(control);
+  return label;
+}
+
+function newLoadForm(product) {
+  const branch = el("select");
+  const records = numberInput(100000, 1, 10000000);
+  // Larger seeds would be rounded on their way into JSON.
+  const seed = numberInput(1, 0, Number.MAX_SAFE_INTEGER);
+  const percent = numberInput(5, 0, 100, "any");
+  const button = el("button", "Start load");
+  const message = el("p", undefined, "error");
+  message.setAttribute("role", "alert");
+
+  const form = el("form", undefined, "field");
+  form.append(
+    labelled("Branch", branch),
+    labelled("Records", records),
+    labelled("Seed", seed),
+    labelled("Records with faults (%)", percent),
+    button,
+  );
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    button.disabled = true;
+    message.textContent = "";
+    try {
+      const path = `/v1/products/${encodeURIComponent(product)}/branches/${encodeURIComponent(branch.value)}/loads`;
+      await postJSON(path, {
+        records: Number(records.value),
+        seed: Number(seed.value),
+        fault_rate: Number(percent.value) / 100,
+      });
+      await poll();
+    } catch (err) {
+      message.textContent = err.message;
+    } finally {
+      button.disabled = false;
+    }
+  });
+
+  const view = el("details", undefined, "panel");
+  view.append(el("summary", "Load sample data"), form, message);
+  return { view, branch };
+}
+
+function loadForm(product) {
+  if (!loadForms.has(product.name)) loadForms.set(product.name, newLoadForm(product.name));
+  const { view, branch } = loadForms.get(product.name);
+  setBranches(branch, product.branches.map((b) => b.name));
+  return view;
+}
+
+function newRows(load) {
+  if (load.state === "running") return "pending";
+  const added = load.added.toLocaleString();
+  return load.state === "succeeded" && load.added < load.valid ? `${added} (rest was there)` : added;
+}
+
+function timeTaken({ started_at, finished_at }) {
+  if (!finished_at) return "pending";
+  const seconds = (new Date(finished_at) - new Date(started_at)) / 1000;
+  return `${seconds.toLocaleString(undefined, { maximumFractionDigits: 2 })} s`;
+}
+
+// Separate from render(), so that a running load does not rebuild the products and their forms.
+function renderLoads() {
+  const state = JSON.stringify(loads);
+  if (state === renderedLoads) return;
+  renderedLoads = state;
+
+  $("loads").hidden = loads.length === 0;
+  const list = table(["Load", "Product / branch", "State", "Read", "Valid", "Rejected", "New rows", "Commit", "Time"]);
+  for (const load of loads) {
+    const status = el("td", load.state, load.state === "failed" ? "state error" : "state");
+    if (load.error) status.append(el("p", load.error, "error"));
+    list.tBodies[0].insertRow().append(
+      el("td", String(load.id)),
+      el("td", `${load.product} / ${load.branch}`),
+      status,
+      el("td", load.read.toLocaleString()),
+      el("td", load.valid.toLocaleString()),
+      el("td", load.rejected.toLocaleString()),
+      el("td", newRows(load)),
+      el("td", String(load.commit_id ?? (load.state === "running" ? "pending" : "none"))),
+      el("td", timeTaken(load)),
+    );
+  }
+  // The scrolling container stays, so its position and focus survive an update.
+  $("load-list").replaceChildren(list);
 }
 
 function render() {
@@ -192,7 +404,10 @@ function render() {
   const focused = document.activeElement;
   const focusedKey = focused?.dataset.key;
   const focusVisible = focused?.matches(":focus-visible");
+  // Moving a textarea to a new section would scroll it back to the top.
+  const scrolled = [...contractForms.values()].map(({ text }) => [text, text.scrollTop]);
   renderProducts();
+  for (const [text, top] of scrolled) text.scrollTop = top;
   if (focused?.isConnected) {
     focused.focus({ preventScroll: true, focusVisible });
   } else if (focusedKey) {
@@ -213,7 +428,9 @@ function renderProducts() {
       el("h3", product.name),
       product.branches.length ? branchTable(product.name, product.branches) : el("p", "No branches yet."),
       branchForm(product),
+      contractForm(product),
     );
+    if (product.branches.length) section.append(loadForm(product));
     return section;
   }));
 }
@@ -221,9 +438,12 @@ function renderProducts() {
 async function refresh() {
   try {
     await request("/readyz");
+    // Loads first: a load seen as finished is then already in the branches read after it.
+    ({ loads } = await request("/v1/loads"));
     ({ products } = await request("/v1/products"));
     // Load before rendering, so the page changes once.
     await Promise.all([...histories].map(([key, history]) => loadHistory(key, history)));
+    renderLoads();
     render();
     $("status").textContent = "Server and database connected";
     $("status").className = "ok";
@@ -249,8 +469,23 @@ $("create").addEventListener("submit", async (event) => {
   }
 });
 
+let timer;
+let polling = false;
+let pollAgain = false;
+
+// Calling this while it runs asks for one more round, so there is only ever one chain.
 async function poll() {
-  await refresh();
-  setTimeout(poll, 5000);
+  if (polling) {
+    pollAgain = true;
+    return;
+  }
+  clearTimeout(timer);
+  polling = true;
+  do {
+    pollAgain = false;
+    await refresh();
+  } while (pollAgain);
+  polling = false;
+  timer = setTimeout(poll, loads.some((load) => load.state === "running") ? 500 : 5000);
 }
 poll();

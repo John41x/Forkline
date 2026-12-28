@@ -4,12 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"regexp"
+	"strconv"
 	"time"
 
 	"github.com/John41x/Forkline/internal/catalog"
+	"github.com/John41x/Forkline/internal/contract"
+	"github.com/John41x/Forkline/internal/ingest"
+	"github.com/John41x/Forkline/internal/synth"
 	"github.com/John41x/Forkline/internal/ui"
 )
 
@@ -17,6 +23,9 @@ const (
 	maxBodyBytes = 1 << 20
 	historyLimit = 50
 	nameRule     = "name must be 1-63 lowercase letters, digits, hyphens or underscores, starting with a letter or digit"
+	maxRecords   = 10_000_000
+	loadRule     = "request body must be a JSON object with records (a whole number from 1 to 10,000,000), " +
+		"and optionally seed (a whole number, 0 or more) and fault_rate (a number from 0 to 1)"
 )
 
 var validName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
@@ -29,15 +38,24 @@ type Catalog interface {
 	ForkBranch(ctx context.Context, product, name, from string) (catalog.Branch, error)
 	CreateEmptyBranch(ctx context.Context, product, name string) (catalog.Branch, error)
 	BranchHistory(ctx context.Context, product, branch string, limit int) ([]catalog.Commit, error)
+	PutContract(ctx context.Context, product string, ct contract.Contract) (catalog.ContractVersion, error)
+	CurrentContract(ctx context.Context, product string) (catalog.ContractVersion, error)
+}
+
+// Loader runs the loads the API starts.
+type Loader interface {
+	Start(ctx context.Context, product, branch, message string, src ingest.Source) (ingest.Load, error)
+	List() []ingest.Load
 }
 
 type handler struct {
 	catalog Catalog
+	loader  Loader
 }
 
 // Handler returns the control plane's routes and web console.
-func Handler(c Catalog) http.Handler {
-	h := handler{catalog: c}
+func Handler(c Catalog, l Loader) http.Handler {
+	h := handler{catalog: c, loader: l}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
@@ -47,6 +65,13 @@ func Handler(c Catalog) http.Handler {
 	mux.HandleFunc("POST /v1/products", h.createProduct)
 	mux.HandleFunc("POST /v1/products/{product}/branches", h.createBranch)
 	mux.HandleFunc("GET /v1/products/{product}/branches/{branch}/commits", h.branchHistory)
+	mux.HandleFunc("GET /v1/products/{product}/contract", h.currentContract)
+	mux.HandleFunc("PUT /v1/products/{product}/contract", h.putContract)
+	mux.HandleFunc("GET /v1/examples/shipment-contract", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, synth.Contract())
+	})
+	mux.HandleFunc("POST /v1/products/{product}/branches/{branch}/loads", h.startLoad)
+	mux.HandleFunc("GET /v1/loads", h.listLoads)
 	mux.Handle("GET /", ui.Handler())
 
 	// Stops other websites from posting to a locally running server.
@@ -143,6 +168,90 @@ func (h handler) branchHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"commits": commits})
+}
+
+func (h handler) currentContract(w http.ResponseWriter, r *http.Request) {
+	version, err := h.catalog.CurrentContract(r.Context(), r.PathValue("product"))
+	switch {
+	case errors.Is(err, catalog.ErrNotFound):
+		writeError(w, http.StatusNotFound, "no product with that name")
+	case errors.Is(err, catalog.ErrNoContract):
+		writeError(w, http.StatusNotFound, "this product has no contract yet")
+	case err != nil:
+		internalError(w, r, err)
+	default:
+		writeJSON(w, http.StatusOK, version)
+	}
+}
+
+func (h handler) putContract(w http.ResponseWriter, r *http.Request) {
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "could not read the request body; a contract must be at most 1 MiB")
+		return
+	}
+	ct, err := contract.Parse(data)
+	if err != nil {
+		// Shown as it is: it describes only what the caller sent, and says which column is wrong.
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	version, err := h.catalog.PutContract(r.Context(), r.PathValue("product"), ct)
+	if errors.Is(err, catalog.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "no product with that name")
+		return
+	}
+	if err != nil {
+		internalError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, version)
+}
+
+// startLoad loads generated sample shipments into a branch, in the background.
+func (h handler) startLoad(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Records   int64   `json:"records"`
+		Seed      *uint64 `json:"seed"`
+		FaultRate float64 `json:"fault_rate"`
+	}
+	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes)).Decode(&body)
+	if err != nil || body.Records < 1 || body.Records > maxRecords || body.FaultRate < 0 || body.FaultRate > 1 {
+		writeError(w, http.StatusBadRequest, loadRule)
+		return
+	}
+	seed := uint64(1)
+	if body.Seed != nil {
+		seed = *body.Seed
+	}
+	src, err := synth.NewSource(synth.Config{Seed: seed, FaultRate: body.FaultRate}, body.Records)
+	if err != nil {
+		internalError(w, r, err)
+		return
+	}
+	message := fmt.Sprintf("sample load: %d records, seed %d, fault rate %s",
+		body.Records, seed, strconv.FormatFloat(body.FaultRate, 'f', -1, 64))
+
+	load, err := h.loader.Start(r.Context(), r.PathValue("product"), r.PathValue("branch"), message, src)
+	switch {
+	case errors.Is(err, catalog.ErrNotFound):
+		writeError(w, http.StatusNotFound, "no product or branch with that name")
+	case errors.Is(err, catalog.ErrNoContract):
+		writeError(w, http.StatusConflict, "this product has no contract yet; set one first")
+	case errors.Is(err, ingest.ErrBusy):
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusTooManyRequests, "too many loads are running; try again shortly")
+	case errors.Is(err, ingest.ErrClosed):
+		writeError(w, http.StatusServiceUnavailable, "the server is shutting down")
+	case err != nil:
+		internalError(w, r, err)
+	default:
+		writeJSON(w, http.StatusAccepted, load)
+	}
+}
+
+func (h handler) listLoads(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"loads": h.loader.List()})
 }
 
 // internalError logs the cause and keeps it out of the response.

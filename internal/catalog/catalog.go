@@ -23,10 +23,11 @@ const (
 
 // Product is a dataset with its own commit history.
 type Product struct {
-	ID        int64     `json:"id"`
-	Name      string    `json:"name"`
-	CreatedAt time.Time `json:"created_at"`
-	Branches  []Branch  `json:"branches"`
+	ID         int64     `json:"id"`
+	Name       string    `json:"name"`
+	CreatedAt  time.Time `json:"created_at"`
+	ContractID *int64    `json:"contract_id"` // nil until a contract is stored
+	Branches   []Branch  `json:"branches"`
 }
 
 // Branch is a named pointer to a commit.
@@ -81,7 +82,8 @@ func (c *Catalog) CreateProduct(ctx context.Context, name string) (Product, erro
 func (c *Catalog) ListProducts(ctx context.Context) ([]Product, error) {
 	// The left join keeps products that have no branches yet.
 	rows, err := c.pool.Query(ctx, `
-		SELECT p.id, p.name, p.created_at, b.name, b.head_commit_id, b.updated_at
+		SELECT p.id, p.name, p.created_at,
+			(SELECT max(id) FROM contracts WHERE product_id = p.id), b.name, b.head_commit_id, b.updated_at
 		FROM products p
 		LEFT JOIN branches b ON b.product_id = p.id
 		ORDER BY p.name, b.name`)
@@ -96,9 +98,9 @@ func (c *Catalog) ListProducts(ctx context.Context) ([]Product, error) {
 		headID     *int64
 		updatedAt  *time.Time
 	)
-	_, err = pgx.ForEachRow(rows, []any{&p.ID, &p.Name, &p.CreatedAt, &branchName, &headID, &updatedAt}, func() error {
+	_, err = pgx.ForEachRow(rows, []any{&p.ID, &p.Name, &p.CreatedAt, &p.ContractID, &branchName, &headID, &updatedAt}, func() error {
 		if len(products) == 0 || products[len(products)-1].ID != p.ID {
-			products = append(products, Product{ID: p.ID, Name: p.Name, CreatedAt: p.CreatedAt, Branches: []Branch{}})
+			products = append(products, Product{ID: p.ID, Name: p.Name, CreatedAt: p.CreatedAt, ContractID: p.ContractID, Branches: []Branch{}})
 		}
 		if branchName != nil {
 			last := &products[len(products)-1]

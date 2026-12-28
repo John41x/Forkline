@@ -2,8 +2,10 @@
 package synth
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"slices"
 	"strconv"
@@ -260,4 +262,28 @@ func (g *Generator) appendBroken(b []byte, c contract.Column, rule contract.Rule
 		return strconv.AppendFloat(b, *c.Min-float64(1+g.fault.IntN(1000)), 'f', -1, 64)
 	}
 	panic("synth: rule " + string(rule) + " does not change a value")
+}
+
+// Source hands out a fixed number of records as JSON, for ingestion.
+type Source struct {
+	generator *Generator
+	left      int64
+}
+
+// NewSource returns a source of the first n records that cfg gives.
+func NewSource(cfg Config, n int64) (*Source, error) {
+	g, err := New(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &Source{generator: g, left: n}, nil
+}
+
+// Next returns the next record, or io.EOF after the last one.
+func (s *Source) Next(context.Context) ([]byte, error) {
+	if s.left <= 0 {
+		return nil, io.EOF
+	}
+	s.left--
+	return s.generator.Next().JSON, nil
 }
