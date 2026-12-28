@@ -63,9 +63,13 @@ func (c *Catalog) PutObject(ctx context.Context, hash string, sizeBytes, rowCoun
 
 // CreateCommit adds a commit and its file list. It does not move any branch.
 func (c *Catalog) CreateCommit(ctx context.Context, productID int64, parentID *int64, message string, objectHashes []string) (Commit, error) {
+	return createCommit(ctx, c.pool, productID, parentID, message, objectHashes)
+}
+
+func createCommit(ctx context.Context, q querier, productID int64, parentID *int64, message string, objectHashes []string) (Commit, error) {
 	commit := Commit{ParentID: parentID, Message: message}
 	// One statement, so the commit and its file list are stored together or not at all.
-	err := c.pool.QueryRow(ctx, `
+	err := q.QueryRow(ctx, `
 		WITH new_commit AS (
 			INSERT INTO commits (product_id, parent_id, message) VALUES ($1, $2, $3)
 			RETURNING id, created_at
@@ -144,8 +148,12 @@ func (c *Catalog) CreateBranch(ctx context.Context, productID int64, name string
 
 // GetBranch returns one branch of a product.
 func (c *Catalog) GetBranch(ctx context.Context, productID int64, name string) (Branch, error) {
+	return getBranch(ctx, c.pool, productID, name)
+}
+
+func getBranch(ctx context.Context, q querier, productID int64, name string) (Branch, error) {
 	b := Branch{Name: name}
-	err := c.pool.QueryRow(ctx,
+	err := q.QueryRow(ctx,
 		`SELECT head_commit_id, updated_at FROM branches WHERE product_id = $1 AND name = $2`,
 		productID, name,
 	).Scan(&b.HeadCommitID, &b.UpdatedAt)

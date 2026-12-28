@@ -30,6 +30,22 @@ func (f *fakeCatalog) CreateProduct(_ context.Context, name string) (catalog.Pro
 	return catalog.Product{Name: name}, nil
 }
 
+func (f *fakeCatalog) ForkBranch(_ context.Context, product, name, from string) (catalog.Branch, error) {
+	if f.err != nil {
+		return catalog.Branch{}, f.err
+	}
+	f.created = append(f.created, product+"/"+name+" from "+from)
+	return catalog.Branch{Name: name}, nil
+}
+
+func (f *fakeCatalog) CreateEmptyBranch(_ context.Context, product, name string) (catalog.Branch, error) {
+	if f.err != nil {
+		return catalog.Branch{}, f.err
+	}
+	f.created = append(f.created, product+"/"+name)
+	return catalog.Branch{Name: name}, nil
+}
+
 func (f *fakeCatalog) BranchHistory(context.Context, string, string, int) ([]catalog.Commit, error) {
 	return []catalog.Commit{}, f.err
 }
@@ -53,6 +69,12 @@ func TestRoutes(t *testing.T) {
 		{"create with a bad name", "POST", "/v1/products", `{"name":"<b>Ship"}`, nil, 400},
 		{"create with a long name", "POST", "/v1/products", `{"name":"` + strings.Repeat("a", 64) + `"}`, nil, 400},
 		{"create with broken JSON", "POST", "/v1/products", `{"name":`, nil, 400},
+		{"create an empty branch", "POST", "/v1/products/shipments/branches", `{"name":"dev"}`, nil, 201},
+		{"create duplicate branch", "POST", "/v1/products/shipments/branches", `{"name":"dev"}`, catalog.ErrExists, 409},
+		{"create branch from an unknown branch", "POST", "/v1/products/shipments/branches", `{"name":"uat","from":"nope"}`, catalog.ErrNotFound, 404},
+		{"create branch with a bad name", "POST", "/v1/products/shipments/branches", `{"name":"a/b"}`, nil, 400},
+		{"create branch with broken JSON", "POST", "/v1/products/shipments/branches", `{"name":`, nil, 400},
+		{"create branch without a database", "POST", "/v1/products/shipments/branches", `{"name":"dev"}`, down, 500},
 		{"history", "GET", "/v1/products/shipments/branches/main/commits", "", nil, 200},
 		{"history of an unknown branch", "GET", "/v1/products/shipments/branches/nope/commits", "", catalog.ErrNotFound, 404},
 		{"history without a database", "GET", "/v1/products/shipments/branches/main/commits", "", down, 500},
@@ -75,6 +97,22 @@ func TestRoutes(t *testing.T) {
 				t.Fatalf("created %v with status %d", f.created, rec.Code)
 			}
 		})
+	}
+}
+
+// An empty "from" is a mistake in the request, not a wish for an empty branch.
+func TestCreateBranchSource(t *testing.T) {
+	for body, want := range map[string]string{
+		`{"name":"dev"}`:              "shipments/dev",
+		`{"name":"uat","from":"dev"}`: "shipments/uat from dev",
+		`{"name":"uat","from":""}`:    "shipments/uat from ",
+	} {
+		f := &fakeCatalog{}
+		rec := httptest.NewRecorder()
+		Handler(f).ServeHTTP(rec, httptest.NewRequest("POST", "/v1/products/shipments/branches", strings.NewReader(body)))
+		if len(f.created) != 1 || f.created[0] != want {
+			t.Errorf("%s created %q, want %q", body, f.created, want)
+		}
 	}
 }
 

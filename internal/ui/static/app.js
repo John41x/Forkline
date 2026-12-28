@@ -23,11 +23,20 @@ async function request(path, options) {
   return body;
 }
 
+const postJSON = (path, body) => request(path, {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(body),
+});
+
 const HISTORY_LIMIT = 50; // Matches the server.
 
 let products = [];
 // Open histories by branch key. They outlive the elements that show them.
 const histories = new Map();
+// "New branch" forms by product. The same elements are reused on every render,
+// so a half-typed name survives an update.
+const branchForms = new Map();
 let rendered = "";
 
 const historyKey = (product, branch) => JSON.stringify([product, branch]);
@@ -119,6 +128,61 @@ function branchTable(product, branches) {
   return node;
 }
 
+function newBranchForm(product) {
+  const name = el("input");
+  name.name = "name";
+  name.required = true;
+  name.autocomplete = "off";
+  name.spellcheck = false;
+  const from = el("select");
+  from.name = "from";
+  const button = el("button", "Create");
+  const message = el("p", undefined, "error");
+  message.setAttribute("role", "alert");
+
+  const nameLabel = el("label", "Branch name");
+  nameLabel.append(name);
+  const fromLabel = el("label", "Start from");
+  fromLabel.append(from);
+  const form = el("form", undefined, "field");
+  form.append(nameLabel, fromLabel, button);
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    button.disabled = true;
+    message.textContent = "";
+    try {
+      const body = { name: name.value.trim() };
+      if (from.value) body.from = from.value;
+      await postJSON(`/v1/products/${encodeURIComponent(product)}/branches`, body);
+      name.value = "";
+      await refresh();
+    } catch (err) {
+      message.textContent = err.message;
+    } finally {
+      button.disabled = false;
+    }
+  });
+
+  const view = el("details", undefined, "new-branch");
+  view.append(el("summary", "New branch"), form, message);
+  return { view, from };
+}
+
+function branchForm(product) {
+  if (!branchForms.has(product.name)) branchForms.set(product.name, newBranchForm(product.name));
+  const { view, from } = branchForms.get(product.name);
+  const names = product.branches.map((branch) => branch.name);
+  const chosen = from.value;
+  const options = [...names, ""];
+  // Rebuilding would close an open list, so do it only when the branches change.
+  if (JSON.stringify([...from.options].map((option) => option.value)) !== JSON.stringify(options)) {
+    from.replaceChildren(...options.map((name) => new Option(name || "nothing (empty)", name)));
+    from.value = names.includes(chosen) ? chosen : names[0] ?? "";
+  }
+  return view;
+}
+
 function render() {
   // Leaving an unchanged page alone avoids flicker and keeps text selections.
   const state = JSON.stringify([products, [...histories].map(([key, h]) => [key, h.commits, h.error])]);
@@ -129,7 +193,9 @@ function render() {
   const focusedKey = focused?.dataset.key;
   const focusVisible = focused?.matches(":focus-visible");
   renderProducts();
-  if (focusedKey) {
+  if (focused?.isConnected) {
+    focused.focus({ preventScroll: true, focusVisible });
+  } else if (focusedKey) {
     [...$("products").querySelectorAll("button[data-key]")]
       .find((button) => button.dataset.key === focusedKey)
       ?.focus({ preventScroll: true, focusVisible });
@@ -146,6 +212,7 @@ function renderProducts() {
     section.append(
       el("h3", product.name),
       product.branches.length ? branchTable(product.name, product.branches) : el("p", "No branches yet."),
+      branchForm(product),
     );
     return section;
   }));
@@ -172,11 +239,7 @@ $("create").addEventListener("submit", async (event) => {
   button.disabled = true;
   $("message").textContent = "";
   try {
-    await request("/v1/products", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: $("name").value.trim() }),
-    });
+    await postJSON("/v1/products", { name: $("name").value.trim() });
     event.target.reset();
     await refresh();
   } catch (err) {

@@ -41,6 +41,11 @@ type Catalog struct {
 	pool *pgxpool.Pool
 }
 
+// querier is a pool or a transaction.
+type querier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
 // Open creates a Catalog. The schema must already be migrated.
 func Open(ctx context.Context, databaseURL string) (*Catalog, error) {
 	pool, err := pgxpool.New(ctx, databaseURL)

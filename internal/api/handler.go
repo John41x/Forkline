@@ -16,15 +16,18 @@ import (
 const (
 	maxBodyBytes = 1 << 20
 	historyLimit = 50
+	nameRule     = "name must be 1-63 lowercase letters, digits, hyphens or underscores, starting with a letter or digit"
 )
 
-var productName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
+var validName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
 
 // Catalog is the metadata storage the API needs.
 type Catalog interface {
 	Ping(ctx context.Context) error
 	CreateProduct(ctx context.Context, name string) (catalog.Product, error)
 	ListProducts(ctx context.Context) ([]catalog.Product, error)
+	ForkBranch(ctx context.Context, product, name, from string) (catalog.Branch, error)
+	CreateEmptyBranch(ctx context.Context, product, name string) (catalog.Branch, error)
 	BranchHistory(ctx context.Context, product, branch string, limit int) ([]catalog.Commit, error)
 }
 
@@ -42,6 +45,7 @@ func Handler(c Catalog) http.Handler {
 	mux.HandleFunc("GET /readyz", h.ready)
 	mux.HandleFunc("GET /v1/products", h.listProducts)
 	mux.HandleFunc("POST /v1/products", h.createProduct)
+	mux.HandleFunc("POST /v1/products/{product}/branches", h.createBranch)
 	mux.HandleFunc("GET /v1/products/{product}/branches/{branch}/commits", h.branchHistory)
 	mux.Handle("GET /", ui.Handler())
 
@@ -78,9 +82,8 @@ func (h handler) createProduct(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "request body must be a JSON object with a name")
 		return
 	}
-	if !productName.MatchString(body.Name) {
-		writeError(w, http.StatusBadRequest,
-			"name must be 1-63 lowercase letters, digits, hyphens or underscores, starting with a letter or digit")
+	if !validName.MatchString(body.Name) {
+		writeError(w, http.StatusBadRequest, nameRule)
 		return
 	}
 	product, err := h.catalog.CreateProduct(r.Context(), body.Name)
@@ -93,6 +96,40 @@ func (h handler) createProduct(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, product)
+}
+
+// createBranch starts a branch at the head of the branch named in "from", or empty without it.
+func (h handler) createBranch(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Name string  `json:"name"`
+		From *string `json:"from"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes)).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "request body must be a JSON object with a name and an optional from")
+		return
+	}
+	if !validName.MatchString(body.Name) {
+		writeError(w, http.StatusBadRequest, nameRule)
+		return
+	}
+
+	var branch catalog.Branch
+	var err error
+	if body.From == nil {
+		branch, err = h.catalog.CreateEmptyBranch(r.Context(), r.PathValue("product"), body.Name)
+	} else {
+		branch, err = h.catalog.ForkBranch(r.Context(), r.PathValue("product"), body.Name, *body.From)
+	}
+	switch {
+	case errors.Is(err, catalog.ErrExists):
+		writeError(w, http.StatusConflict, "a branch with that name already exists")
+	case errors.Is(err, catalog.ErrNotFound):
+		writeError(w, http.StatusNotFound, "no product or source branch with that name")
+	case err != nil:
+		internalError(w, r, err)
+	default:
+		writeJSON(w, http.StatusCreated, branch)
+	}
 }
 
 func (h handler) branchHistory(w http.ResponseWriter, r *http.Request) {
