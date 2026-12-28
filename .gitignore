@@ -1,0 +1,7 @@
+.forkline/
+/bin/
+/data/
+*.parquet
+*.duckdb
+.env
+.DS_Store
