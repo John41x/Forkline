@@ -62,8 +62,23 @@ textarea { display: block; width: 100%; resize: vertical; font: .875rem/1.4 ui-m
 .buttons { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .5rem; }
 .buttons .toggle { padding: .5rem .75rem; }
 .product .ok { color: var(--accent); }
-.scroll { overflow-x: auto; }
+.scroll { overflow-x: auto; container-type: inline-size; }
 .scroll th, .scroll td { white-space: nowrap; }
 .scroll .state { text-transform: capitalize; }
 .scroll .state.error, .scroll .error { color: var(--bad); }
 .scroll .state p { margin: 0; min-width: 14rem; white-space: normal; text-transform: none; }
+/* As wide as what is visible, not as the table, and it stays put when the table scrolls. */
+.scroll .detail-cell { padding: 0; }
+.detail { position: sticky; left: 0; width: 100cqw; padding-bottom: .75rem; white-space: normal; }
+.detail p { margin: .25rem 0 0; }
+.scroll .detail th, .scroll .detail td { white-space: normal; overflow-wrap: anywhere; }
+.scroll .records th, .scroll .records td:first-child { white-space: nowrap; }
+.scroll .records td:nth-child(2) { min-width: 13rem; overflow-wrap: break-word; }
+.scroll .detail .content { white-space: pre-wrap; font: .875rem/1.4 ui-monospace, monospace; }
+@container (max-width: 36rem) {
+  .records thead { display: none; }
+  .records, .records tbody, .records td { display: block; }
+  .records tr { display: block; padding: .5rem 0; border-top: 1px solid var(--line); }
+  .scroll .records td { padding: 0; }
+  .records td:first-child::before { content: "Record "; }
+}

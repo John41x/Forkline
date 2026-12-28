@@ -15,6 +15,7 @@ import (
 	"github.com/John41x/Forkline/internal/api"
 	"github.com/John41x/Forkline/internal/catalog"
 	"github.com/John41x/Forkline/internal/ingest"
+	"github.com/John41x/Forkline/internal/quarantine"
 	"github.com/John41x/Forkline/internal/store"
 )
 
@@ -61,5 +62,5 @@ func run(ctx context.Context, addr, dataDir, databaseURL string) error {
 		return fmt.Errorf("listen on %s: %w", addr, err)
 	}
 	slog.Info("listening", "addr", ln.Addr().String())
-	return api.Serve(ctx, ln, api.Handler(cat, loader))
+	return api.Serve(ctx, ln, api.Handler(cat, loader, quarantine.Reader{Store: files}))
 }

@@ -1,16 +1,19 @@
 package catalog
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 
+	"github.com/John41x/Forkline/internal/contract"
 	"golang.org/x/sync/errgroup"
 )
 
 // Subtests share one database, so each one works in its own product and hashes.
-func TestAppendToBranch(t *testing.T) {
+func TestLoadsAppendToBranch(t *testing.T) {
 	t.Parallel()
 	url := startPostgres(t)
 	if err := Migrate(t.Context(), url); err != nil {
@@ -22,6 +25,10 @@ func TestAppendToBranch(t *testing.T) {
 	}
 	t.Cleanup(c.Close)
 
+	ct, err := contract.Parse([]byte(`{"columns":[{"name":"a","type":"bool"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
 	setup := func(t *testing.T, name string) (productID int64) {
 		t.Helper()
 		p, err := c.CreateProduct(t.Context(), name)
@@ -31,10 +38,29 @@ func TestAppendToBranch(t *testing.T) {
 		if _, err := c.CreateEmptyBranch(t.Context(), name, "dev"); err != nil {
 			t.Fatal(err)
 		}
+		if _, err := c.PutContract(t.Context(), name, ct); err != nil {
+			t.Fatal(err)
+		}
 		return p.ID
 	}
 	file := func(n int, rows int64) NewObject {
 		return NewObject{Hash: fmt.Sprintf("%064x", n), SizeBytes: 100, RowCount: rows}
+	}
+	// load stores a successful load of these files.
+	load := func(ctx context.Context, productID int64, branch string, files []NewObject) (Load, error) {
+		id, err := c.NextLoadID(ctx)
+		if err != nil {
+			return Load{}, err
+		}
+		var contractID int64
+		if err := c.pool.QueryRow(ctx, `SELECT max(id) FROM contracts WHERE product_id = $1`, productID).Scan(&contractID); err != nil {
+			return Load{}, err
+		}
+		rows := rowsIn(files)
+		return c.FinishLoad(ctx, Load{
+			ID: id, ProductID: productID, Branch: branch, ContractID: contractID, Message: "load", State: Succeeded,
+			Counts: Counts{Read: rows, Valid: rows}, StartedAt: time.Now(),
+		}, LoadFiles{Valid: files})
 	}
 	// held returns what is on the dev branch: its hashes, in order, and their rows.
 	held := func(t *testing.T, productID int64) (hashes []string, rows int64) {
@@ -58,25 +84,25 @@ func TestAppendToBranch(t *testing.T) {
 		t.Parallel()
 		p := setup(t, "union")
 		one, two, three := file(0x11, 5), file(0x12, 7), file(0x13, 9)
-		first, err := c.AppendToBranch(t.Context(), p, "dev", "first", []NewObject{two, one, two})
-		if err != nil || first.Rows != 12 || first.Commit == nil {
+		first, err := load(t.Context(), p, "dev", []NewObject{two, one, two})
+		if err != nil || first.Added != 12 || first.CommitID == nil {
 			t.Fatalf("first = %+v, err = %v; want 12 rows", first, err)
 		}
-		second, err := c.AppendToBranch(t.Context(), p, "dev", "second", []NewObject{three, one})
-		if err != nil || second.Rows != 9 || second.Commit == nil || *second.Commit.ParentID != first.Commit.ID {
-			t.Fatalf("second = %+v, err = %v; want 9 rows on top of %d", second, err, first.Commit.ID)
+		second, err := load(t.Context(), p, "dev", []NewObject{three, one})
+		if err != nil || second.Added != 9 || second.CommitID == nil {
+			t.Fatalf("second = %+v, err = %v; want 9 rows", second, err)
 		}
 		hashes, rows := held(t, p)
 		if !slices.Equal(hashes, []string{one.Hash, two.Hash, three.Hash}) || rows != 21 {
 			t.Fatalf("branch holds %v with %d rows", hashes, rows)
 		}
 
-		again, err := c.AppendToBranch(t.Context(), p, "dev", "again", []NewObject{one, three})
-		if err != nil || again.Rows != 0 || again.Commit != nil {
+		again, err := load(t.Context(), p, "dev", []NewObject{one, three})
+		if err != nil || again.Added != 0 || again.CommitID != nil {
 			t.Fatalf("repeat = %+v, err = %v; want no commit", again, err)
 		}
-		if b, err := c.GetBranch(t.Context(), p, "dev"); err != nil || b.HeadCommitID != second.Commit.ID {
-			t.Fatalf("branch = %+v, err = %v; want it still at %d", b, err, second.Commit.ID)
+		if b, err := c.GetBranch(t.Context(), p, "dev"); err != nil || b.HeadCommitID != *second.CommitID {
+			t.Fatalf("branch = %+v, err = %v; want it still at %d", b, err, *second.CommitID)
 		}
 	})
 
@@ -93,8 +119,8 @@ func TestAppendToBranch(t *testing.T) {
 				for n := range shared {
 					files = append(files, file(0x3000+(n*7+i)%shared, 1))
 				}
-				got, err := c.AppendToBranch(t.Context(), p, "dev", "load", files)
-				added[i] = got.Rows
+				got, err := load(t.Context(), p, "dev", files)
+				added[i] = got.Added
 				return err
 			})
 		}
@@ -114,10 +140,10 @@ func TestAppendToBranch(t *testing.T) {
 	t.Run("errors change nothing", func(t *testing.T) {
 		t.Parallel()
 		p := setup(t, "errors")
-		if _, err := c.AppendToBranch(t.Context(), p, "nope", "x", []NewObject{file(0x41, 1)}); !errors.Is(err, ErrNotFound) {
+		if _, err := load(t.Context(), p, "nope", []NewObject{file(0x41, 1)}); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("unknown branch: err = %v, want ErrNotFound", err)
 		}
-		if _, err := c.AppendToBranch(t.Context(), p, "dev", "x", []NewObject{file(0x42, 1), file(0x41, 2)}); !errors.Is(err, ErrMismatch) {
+		if _, err := load(t.Context(), p, "dev", []NewObject{file(0x42, 1), file(0x41, 2)}); !errors.Is(err, ErrMismatch) {
 			t.Fatalf("changed row count: err = %v, want ErrMismatch", err)
 		}
 		if hashes, _ := held(t, p); len(hashes) != 0 {

@@ -1,17 +1,17 @@
-// Package ingest checks records against a contract and writes the good ones to a branch.
+// Package ingest checks records against a contract, writes the good ones to a branch and
+// quarantines the rest.
 package ingest
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"runtime"
-	"slices"
-	"sync"
 
+	"github.com/John41x/Forkline/internal/catalog"
 	"github.com/John41x/Forkline/internal/contract"
+	"github.com/John41x/Forkline/internal/quarantine"
 	"github.com/John41x/Forkline/internal/store"
 	"github.com/John41x/Forkline/internal/table"
 	"golang.org/x/sync/errgroup"
@@ -26,47 +26,38 @@ type Source interface {
 // Config sizes the pool. A zero field takes its default. Memory in use is bounded by about
 // (2*Workers + 1) batches.
 type Config struct {
-	Workers      int // goroutines that check and write batches; default GOMAXPROCS
+	// Workers is the number of goroutines that check and write batches. The default is
+	// GOMAXPROCS, but at most 8, as each worker can add two batches to the memory in use.
+	Workers      int
 	BatchRecords int // most records in a batch; default 20,000
 	BatchBytes   int // most record bytes in a batch, unless one record is larger; default 16 MiB
 }
 
-// Counts says how many records a load has finished with. Read is always Valid + Rejected.
-type Counts struct {
-	Read     int64 `json:"read"`
-	Valid    int64 `json:"valid"`
-	Rejected int64 `json:"rejected"`
-}
-
-// Result is a finished run. The files are stored but belong to no branch yet.
+// Result is a finished run. The files are stored but belong to no branch or load yet.
 type Result struct {
-	Counts
-	Files []table.File // in batch order; a batch with no valid record has none
+	catalog.Counts
+	Files       []table.File     // valid rows, in batch order; a batch with none has no file
+	Quarantined []table.File     // the other records, in the same way
+	Reasons     []catalog.Reason // most records first; never nil
 }
 
-// Run reads src to its end and writes the valid records to files, one file per batch.
-// Batches are cut by the source alone, so the same records give the same files
-// whatever the number of workers. progress, if not nil, gets the totals after each
-// batch, one call at a time. On error or cancellation every goroutine and temp file is
-// gone before Run returns.
-func Run(ctx context.Context, src Source, ct contract.Contract, st *store.Store, cfg Config, progress func(Counts)) (Result, error) {
+// Run reads src to its end. For each batch it writes the valid records to one file and
+// quarantines the others in another. Batches are cut by the source alone, so the same
+// records give the same files whatever the number of workers. progress, if not nil, gets
+// the totals after each batch, one call at a time and in batch order. On error or
+// cancellation every goroutine and temp file is gone before Run returns.
+func Run(ctx context.Context, src Source, ct contract.Contract, st *store.Store, cfg Config, progress func(catalog.Counts)) (Result, error) {
 	cfg = cfg.withDefaults()
 	validator, err := ct.Validator()
 	if err != nil {
 		return Result{}, fmt.Errorf("ingest: %w", err)
 	}
-	columns := ct.TableColumns()
+	checker := checker{validator: validator, store: st, columns: ct.TableColumns()}
 
-	// numbered is a file and the place of its batch in the source.
-	type numbered struct {
-		batch int
-		file  table.File
-	}
-	var (
-		mu    sync.Mutex
-		total Counts
-		files []numbered
-	)
+	// A batch's turn gives its worker these to itself.
+	var result Result
+	reasons := reasonCounts{}
+
 	group, groupCtx := errgroup.WithContext(ctx)
 	// The capacity is what makes the reader wait for slow workers.
 	batches := make(chan batch, cfg.Workers)
@@ -83,21 +74,27 @@ func Run(ctx context.Context, src Source, ct contract.Contract, st *store.Store,
 					if !ok {
 						return nil
 					}
-					file, counts, err := write(groupCtx, b.records, validator, st, columns)
+					checked, err := checker.check(groupCtx, b)
 					if err != nil {
 						return err
 					}
-					mu.Lock()
-					if counts.Valid > 0 {
-						files = append(files, numbered{b.number, file})
+					// Totals are added in batch order, so that they, and which reasons
+					// are kept, do not depend on which worker is quickest.
+					select {
+					case <-b.turn:
+					case <-groupCtx.Done():
+						return groupCtx.Err()
 					}
-					total.Read += counts.Read
-					total.Valid += counts.Valid
-					total.Rejected += counts.Rejected
+					result.Read += checked.counts.Read
+					result.Valid += checked.counts.Valid
+					result.Quarantined = appendFile(result.Quarantined, checked.quarantined)
+					result.Files = appendFile(result.Files, checked.valid)
+					result.Counts.Quarantined += checked.counts.Quarantined
+					reasons.add(checked.reasons)
 					if progress != nil {
-						progress(total)
+						progress(result.Counts)
 					}
-					mu.Unlock()
+					close(b.done)
 				}
 			}
 		})
@@ -110,18 +107,21 @@ func Run(ctx context.Context, src Source, ct contract.Contract, st *store.Store,
 	if err != nil {
 		return Result{}, fmt.Errorf("ingest: %w", err)
 	}
-
-	slices.SortFunc(files, func(a, b numbered) int { return cmp.Compare(a.batch, b.batch) })
-	result := Result{Counts: total}
-	for _, f := range files {
-		result.Files = append(result.Files, f.file)
-	}
+	result.Reasons = reasons.sorted()
 	return result, nil
+}
+
+// appendFile adds the file, unless it is the zero value of a batch that needed none.
+func appendFile(files []table.File, file table.File) []table.File {
+	if file.Rows == 0 {
+		return files
+	}
+	return append(files, file)
 }
 
 func (c Config) withDefaults() Config {
 	if c.Workers <= 0 {
-		c.Workers = runtime.GOMAXPROCS(0)
+		c.Workers = min(runtime.GOMAXPROCS(0), 8)
 	}
 	if c.BatchRecords <= 0 {
 		c.BatchRecords = 20_000
@@ -132,16 +132,20 @@ func (c Config) withDefaults() Config {
 	return c
 }
 
-// batch is a run of records from the source, numbered from zero.
+// batch is a run of records from the source.
 type batch struct {
-	number  int
+	first   int64 // place of its first record in the source, from 0
 	records [][]byte
+	turn    <-chan struct{} // closed once the batch before has been added to the totals
+	done    chan struct{}   // for the worker to close once this one has
 }
 
 // cut reads src into batches and sends them. It closes out only when it has sent
 // everything, so that workers never mistake a failure for the end.
 func cut(ctx context.Context, src Source, cfg Config, out chan<- batch) error {
-	var next batch
+	start := make(chan struct{})
+	close(start)
+	next := batch{turn: start, done: make(chan struct{})}
 	size := 0
 	send := func() error {
 		select {
@@ -149,7 +153,7 @@ func cut(ctx context.Context, src Source, cfg Config, out chan<- batch) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		}
-		next, size = batch{number: next.number + 1}, 0
+		next, size = batch{first: next.first + int64(len(next.records)), turn: next.done, done: make(chan struct{})}, 0
 		return nil
 	}
 	for {
@@ -186,41 +190,76 @@ func cut(ctx context.Context, src Source, cfg Config, out chan<- batch) error {
 	return nil
 }
 
-// write stores the valid records as one file. With no valid record there is no file.
-func write(ctx context.Context, records [][]byte, v *contract.Validator, st *store.Store, columns []table.Column) (table.File, Counts, error) {
+// checker holds what every batch is checked with.
+type checker struct {
+	validator *contract.Validator
+	store     *store.Store
+	columns   []table.Column
+}
+
+// checked is what became of one batch. A file with no rows was not made.
+type checked struct {
+	counts             catalog.Counts
+	valid, quarantined table.File
+	reasons            []catalog.Reason // in the order they first appeared
+}
+
+// check writes the two files of a batch, each started at its first record. Neither is
+// published before every record has been checked.
+func (c checker) check(ctx context.Context, b batch) (checked, error) {
 	var (
-		w      *table.Writer
-		counts Counts
+		out   checked
+		valid *table.Writer
+		bad   *quarantine.Writer
+		tally tally
 	)
-	for _, record := range records {
+	for i, record := range b.records {
 		if err := ctx.Err(); err != nil {
-			return table.File{}, Counts{}, err
+			return checked{}, err
 		}
-		counts.Read++
-		row, violations := v.Validate(record)
+		out.counts.Read++
+		row, violations := c.validator.Validate(record)
 		if violations != nil {
-			counts.Rejected++
+			if bad == nil {
+				var err error
+				if bad, err = quarantine.Create(c.store); err != nil {
+					return checked{}, err
+				}
+				// Does nothing after a commit.
+				defer bad.Abort()
+			}
+			r := quarantine.Record{Position: b.first + int64(i), Data: record, Violations: violations}
+			if err := bad.Write(r); err != nil {
+				return checked{}, err
+			}
+			tally.add(violations)
+			out.counts.Quarantined++
 			continue
 		}
-		if w == nil {
+		if valid == nil {
 			var err error
-			if w, err = table.Create(st, columns); err != nil {
-				return table.File{}, Counts{}, err
+			if valid, err = table.Create(c.store, c.columns); err != nil {
+				return checked{}, err
 			}
-			// Does nothing after a commit.
-			defer w.Abort()
+			defer valid.Abort()
 		}
-		if err := w.Write(row); err != nil {
-			return table.File{}, Counts{}, err
+		if err := valid.Write(row); err != nil {
+			return checked{}, err
 		}
-		counts.Valid++
+		out.counts.Valid++
 	}
-	if w == nil {
-		return table.File{}, counts, nil
+
+	var err error
+	if valid != nil {
+		if out.valid, err = valid.Commit(); err != nil {
+			return checked{}, err
+		}
 	}
-	file, err := w.Commit()
-	if err != nil {
-		return table.File{}, Counts{}, err
+	if bad != nil {
+		if out.quarantined, err = bad.Commit(); err != nil {
+			return checked{}, err
+		}
 	}
-	return file, counts, nil
+	out.reasons = tally.reasons
+	return out, nil
 }

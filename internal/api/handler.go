@@ -6,15 +6,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"log/slog"
 	"net/http"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/John41x/Forkline/internal/catalog"
 	"github.com/John41x/Forkline/internal/contract"
 	"github.com/John41x/Forkline/internal/ingest"
+	"github.com/John41x/Forkline/internal/quarantine"
 	"github.com/John41x/Forkline/internal/synth"
 	"github.com/John41x/Forkline/internal/ui"
 )
@@ -24,6 +28,8 @@ const (
 	historyLimit = 50
 	nameRule     = "name must be 1-63 lowercase letters, digits, hyphens or underscores, starting with a letter or digit"
 	maxRecords   = 10_000_000
+	shownRecords = 50    // quarantined records in one answer
+	shownBytes   = 2_000 // of each record's text
 	loadRule     = "request body must be a JSON object with records (a whole number from 1 to 10,000,000), " +
 		"and optionally seed (a whole number, 0 or more) and fault_rate (a number from 0 to 1)"
 )
@@ -40,22 +46,29 @@ type Catalog interface {
 	BranchHistory(ctx context.Context, product, branch string, limit int) ([]catalog.Commit, error)
 	PutContract(ctx context.Context, product string, ct contract.Contract) (catalog.ContractVersion, error)
 	CurrentContract(ctx context.Context, product string) (catalog.ContractVersion, error)
+	GetLoad(ctx context.Context, id int64) (catalog.Load, []catalog.Object, error)
 }
 
 // Loader runs the loads the API starts.
 type Loader interface {
-	Start(ctx context.Context, product, branch, message string, src ingest.Source) (ingest.Load, error)
-	List() []ingest.Load
+	Start(ctx context.Context, product, branch, message string, src ingest.Source) (catalog.Load, error)
+	List(ctx context.Context) ([]catalog.Load, error)
+}
+
+// Quarantine reads the files that hold the records which broke their contract.
+type Quarantine interface {
+	Read(hash string) iter.Seq2[quarantine.Record, error]
 }
 
 type handler struct {
-	catalog Catalog
-	loader  Loader
+	catalog    Catalog
+	loader     Loader
+	quarantine Quarantine
 }
 
 // Handler returns the control plane's routes and web console.
-func Handler(c Catalog, l Loader) http.Handler {
-	h := handler{catalog: c, loader: l}
+func Handler(c Catalog, l Loader, q Quarantine) http.Handler {
+	h := handler{catalog: c, loader: l, quarantine: q}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
@@ -72,6 +85,7 @@ func Handler(c Catalog, l Loader) http.Handler {
 	})
 	mux.HandleFunc("POST /v1/products/{product}/branches/{branch}/loads", h.startLoad)
 	mux.HandleFunc("GET /v1/loads", h.listLoads)
+	mux.HandleFunc("GET /v1/loads/{id}/quarantine", h.quarantinedRecords)
 	mux.Handle("GET /", ui.Handler())
 
 	// Stops other websites from posting to a locally running server.
@@ -250,8 +264,83 @@ func (h handler) startLoad(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (h handler) listLoads(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"loads": h.loader.List()})
+func (h handler) listLoads(w http.ResponseWriter, r *http.Request) {
+	loads, err := h.loader.List(r.Context())
+	if err != nil {
+		internalError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"loads": loads})
+}
+
+type quarantinedRecord struct {
+	Position   int64                `json:"position"`
+	Text       string               `json:"text"`
+	Truncated  bool                 `json:"truncated"`
+	Violations []contract.Violation `json:"violations"`
+}
+
+// quarantinedRecords shows why a load's records were rejected, with the first few of them.
+func (h handler) quarantinedRecords(w http.ResponseWriter, r *http.Request) {
+	const notFound = "no finished load with that number"
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusNotFound, notFound)
+		return
+	}
+	load, files, err := h.catalog.GetLoad(r.Context(), id)
+	if errors.Is(err, catalog.ErrNotFound) {
+		writeError(w, http.StatusNotFound, notFound)
+		return
+	}
+	if err != nil {
+		internalError(w, r, err)
+		return
+	}
+	records, err := h.firstRecords(files)
+	if err != nil {
+		internalError(w, r, err)
+		return
+	}
+	reasons := load.Reasons
+	if reasons == nil {
+		reasons = []catalog.Reason{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"quarantined": load.Quarantined, "reasons": reasons, "records": records})
+}
+
+// firstRecords reads the files in order, and opens no more of them than it needs.
+func (h handler) firstRecords(files []catalog.Object) ([]quarantinedRecord, error) {
+	records := []quarantinedRecord{}
+	for _, file := range files {
+		if len(records) == shownRecords {
+			break
+		}
+		for record, err := range h.quarantine.Read(file.Hash) {
+			if err != nil {
+				return nil, fmt.Errorf("read quarantine file %s: %w", file.Hash, err)
+			}
+			text, truncated := shownText(record.Data)
+			records = append(records, quarantinedRecord{record.Position, text, truncated, record.Violations})
+			if len(records) == shownRecords {
+				break
+			}
+		}
+	}
+	return records, nil
+}
+
+// shownText makes a record safe to put in JSON, and short enough to send.
+func shownText(data []byte) (string, bool) {
+	text := strings.ToValidUTF8(string(data), string(utf8.RuneError))
+	if len(text) <= shownBytes {
+		return text, false
+	}
+	end := shownBytes
+	for !utf8.RuneStart(text[end]) {
+		end--
+	}
+	return text[:end], true
 }
 
 // internalError logs the cause and keeps it out of the response.

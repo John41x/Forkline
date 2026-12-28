@@ -2,6 +2,7 @@
 package table
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"time"
@@ -21,6 +22,7 @@ const (
 	Float64   Type = "float64"   // Go float64
 	Bool      Type = "bool"      // Go bool
 	Timestamp Type = "timestamp" // Go time.Time, stored as UTC microseconds
+	Bytes     Type = "bytes"     // Go []byte, any bytes; not a type that contracts offer
 )
 
 // Column describes one column of a file.
@@ -58,7 +60,7 @@ type Writer struct {
 	parquet *parquet.Writer
 
 	batch []parquet.Row
-	// batchSize counts the string bytes in the batch.
+	// batchSize counts the bytes of strings and byte slices in the batch.
 	batchSize int
 	// flushed is the parquet writer's size after the last row group, so anything above it is buffered.
 	flushed int64
@@ -90,9 +92,9 @@ func Create(s *store.Store, columns []Column) (*Writer, error) {
 			return nil, fmt.Errorf("create table: column %q is missing from the schema", column.Name)
 		}
 		w.leaf[i] = leaf.ColumnIndex
-		if column.Type == String {
+		if column.Type == String || column.Type == Bytes {
 			// The footer keeps the smallest and largest value of every row group in full,
-			// so bounds on long strings would grow memory with the size of the file.
+			// so bounds on long values would grow memory with the size of the file.
 			options = append(options, parquet.SkipPageBounds(column.Name), parquet.SkipPageStatistics(column.Name))
 		}
 	}
@@ -197,7 +199,7 @@ func (w *Writer) flushBatch() error {
 	return nil
 }
 
-// convert checks a row and copies it into parquet values, also returning its string bytes.
+// convert checks a row and copies it into parquet values, also returning the bytes it holds.
 func (w *Writer) convert(row []any) (parquet.Row, int, error) {
 	if len(row) != len(w.columns) {
 		return nil, 0, fmt.Errorf("%w: %d values for %d columns", ErrInvalidRow, len(row), len(w.columns))
@@ -212,7 +214,7 @@ func (w *Writer) convert(row []any) (parquet.Row, int, error) {
 			if value, err = valueOf(column.Type, row[i]); err != nil {
 				return nil, 0, fmt.Errorf("%w: column %q: %w", ErrInvalidRow, column.Name, err)
 			}
-			if column.Type == String {
+			if column.Type == String || column.Type == Bytes {
 				size += len(value.ByteArray())
 			}
 			// Only an optional column has a definition level to say the value is there.
@@ -237,6 +239,11 @@ func valueOf(columnType Type, value any) (parquet.Value, error) {
 				return parquet.Value{}, errors.New("string is not valid UTF-8")
 			}
 			return parquet.ByteArrayValue([]byte(v)), nil
+		}
+	case []byte:
+		if columnType == Bytes {
+			// Copied, as the caller may reuse the slice before the batch is written.
+			return parquet.ByteArrayValue(bytes.Clone(v)), nil
 		}
 	case int64:
 		if columnType == Int64 {
@@ -287,6 +294,8 @@ func groupOf(columns []Column) (parquet.Group, error) {
 			node = parquet.Leaf(parquet.BooleanType)
 		case Timestamp:
 			node = parquet.Timestamp(parquet.Microsecond)
+		case Bytes:
+			node = parquet.Leaf(parquet.ByteArrayType)
 		default:
 			return nil, fmt.Errorf("column %q has unknown type %q", column.Name, column.Type)
 		}

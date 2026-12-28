@@ -41,6 +41,8 @@ const branchForms = new Map();
 // The same goes for the contract and load forms.
 const contractForms = new Map();
 const loadForms = new Map();
+// Quarantine details by load. A finished load does not change, so each is fetched once.
+const quarantines = new Map();
 let rendered = "";
 let renderedLoads = "";
 
@@ -368,14 +370,96 @@ function timeTaken({ started_at, finished_at }) {
   return `${seconds.toLocaleString(undefined, { maximumFractionDigits: 2 })} s`;
 }
 
+const RULES = {
+  malformed: "not valid JSON",
+  unexpected: "column not in the contract",
+  missing: "missing",
+  null: "empty (null)",
+  type: "wrong type",
+  range: "out of range",
+  not_allowed: "value not allowed",
+};
+
+// Unknown columns past a limit are counted together, under no name.
+const columnName = ({ column, rule }) => column || (rule === "unexpected" ? "other columns" : "whole record");
+
+function quarantineView({ data, error }) {
+  const view = el("div", undefined, "detail");
+  if (error) view.append(el("p", `Could not load the records: ${error}`, "error"));
+  if (!data) {
+    if (!error) view.append(el("p", "Loading records"));
+    return view;
+  }
+  const reasons = table(["Column", "Problem", "Records"]);
+  for (const reason of data.reasons) {
+    reasons.tBodies[0].insertRow().append(
+      el("td", columnName(reason)),
+      el("td", RULES[reason.rule] ?? reason.rule),
+      el("td", reason.records.toLocaleString()),
+    );
+  }
+  const records = table(["Record", "Problems", "Content"]);
+  records.className = "records";
+  for (const record of data.records) {
+    const problems = el("td");
+    problems.append(...record.violations.map((v) => el("div", `${columnName(v)}: ${RULES[v.rule] ?? v.rule}`)));
+    records.tBodies[0].insertRow().append(
+      el("td", (record.position + 1).toLocaleString()),
+      problems,
+      el("td", record.truncated ? `${record.text} (cut short)` : record.text, "content"),
+    );
+  }
+  view.append(reasons, records);
+  if (data.quarantined > data.records.length) {
+    view.append(el("p", `Showing the first ${data.records.length} of ${data.quarantined.toLocaleString()}.`));
+  }
+  return view;
+}
+
+async function toggleQuarantine(id) {
+  if (!quarantines.has(id)) quarantines.set(id, { open: false, loading: false, data: null, error: "" });
+  const detail = quarantines.get(id);
+  detail.open = !detail.open;
+  const fetchNow = detail.open && !detail.data && !detail.loading;
+  if (fetchNow) {
+    detail.loading = true;
+    detail.error = "";
+  }
+  renderLoads();
+  if (!fetchNow) return;
+  try {
+    detail.data = await request(`/v1/loads/${id}/quarantine`);
+  } catch (err) {
+    detail.error = err.message;
+  }
+  detail.loading = false;
+  renderLoads();
+}
+
+function quarantinedCell(load) {
+  const cell = el("td", load.quarantined.toLocaleString());
+  if (load.state !== "succeeded" || load.quarantined === 0) return cell;
+  const button = el("button", "View", "toggle");
+  button.type = "button";
+  button.dataset.load = load.id;
+  button.setAttribute("aria-expanded", String(Boolean(quarantines.get(load.id)?.open)));
+  button.setAttribute("aria-label", `Quarantined records of load ${load.id}`);
+  button.addEventListener("click", () => toggleQuarantine(load.id));
+  cell.append(" ", button);
+  return cell;
+}
+
 // Separate from render(), so that a running load does not rebuild the products and their forms.
 function renderLoads() {
-  const state = JSON.stringify(loads);
+  const state = JSON.stringify([loads, [...quarantines].map(([id, q]) => [id, q.open, Boolean(q.data), q.error])]);
   if (state === renderedLoads) return;
   renderedLoads = state;
 
+  const focusedLoad = document.activeElement?.dataset.load;
+  const focusVisible = document.activeElement?.matches(":focus-visible");
+
   $("loads").hidden = loads.length === 0;
-  const list = table(["Load", "Product / branch", "State", "Read", "Valid", "Rejected", "New rows", "Commit", "Time"]);
+  const list = table(["Load", "Product / branch", "State", "Read", "Valid", "Quarantined", "New rows", "Commit", "Time"]);
   for (const load of loads) {
     const status = el("td", load.state, load.state === "failed" ? "state error" : "state");
     if (load.error) status.append(el("p", load.error, "error"));
@@ -385,14 +469,24 @@ function renderLoads() {
       status,
       el("td", load.read.toLocaleString()),
       el("td", load.valid.toLocaleString()),
-      el("td", load.rejected.toLocaleString()),
+      quarantinedCell(load),
       el("td", newRows(load)),
       el("td", String(load.commit_id ?? (load.state === "running" ? "pending" : "none"))),
       el("td", timeTaken(load)),
     );
+    const detail = quarantines.get(load.id);
+    if (detail?.open) {
+      const cell = list.tBodies[0].insertRow().insertCell();
+      cell.colSpan = 9;
+      cell.className = "detail-cell";
+      cell.append(quarantineView(detail));
+    }
   }
   // The scrolling container stays, so its position and focus survive an update.
   $("load-list").replaceChildren(list);
+  if (focusedLoad) {
+    $("load-list").querySelector(`button[data-load="${focusedLoad}"]`)?.focus({ preventScroll: true, focusVisible });
+  }
 }
 
 function render() {

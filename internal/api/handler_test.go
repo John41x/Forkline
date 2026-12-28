@@ -5,14 +5,18 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"iter"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/John41x/Forkline/internal/catalog"
 	"github.com/John41x/Forkline/internal/contract"
 	"github.com/John41x/Forkline/internal/ingest"
+	"github.com/John41x/Forkline/internal/quarantine"
 	"github.com/John41x/Forkline/internal/synth"
 )
 
@@ -20,6 +24,32 @@ type fakeCatalog struct {
 	err     error
 	created []string
 	put     []contract.Contract
+	load    catalog.Load
+	files   []catalog.Object
+}
+
+func (f *fakeCatalog) GetLoad(context.Context, int64) (catalog.Load, []catalog.Object, error) {
+	return f.load, f.files, f.err
+}
+
+type fakeQuarantine struct {
+	files  map[string][]quarantine.Record
+	err    error // yielded after a file's records
+	opened []string
+}
+
+func (f *fakeQuarantine) Read(hash string) iter.Seq2[quarantine.Record, error] {
+	return func(yield func(quarantine.Record, error) bool) {
+		f.opened = append(f.opened, hash)
+		for _, record := range f.files[hash] {
+			if !yield(record, nil) {
+				return
+			}
+		}
+		if f.err != nil {
+			yield(quarantine.Record{}, f.err)
+		}
+	}
 }
 
 func (f *fakeCatalog) PutContract(_ context.Context, _ string, ct contract.Contract) (catalog.ContractVersion, error) {
@@ -40,25 +70,27 @@ type fakeLoader struct {
 	records  []int // how many records each started source gave
 }
 
-func (f *fakeLoader) Start(ctx context.Context, product, branch, message string, src ingest.Source) (ingest.Load, error) {
+func (f *fakeLoader) Start(ctx context.Context, product, branch, message string, src ingest.Source) (catalog.Load, error) {
 	if f.err != nil {
-		return ingest.Load{}, f.err
+		return catalog.Load{}, f.err
 	}
 	n := 0
 	for {
 		if _, err := src.Next(ctx); errors.Is(err, io.EOF) {
 			break
 		} else if err != nil {
-			return ingest.Load{}, err
+			return catalog.Load{}, err
 		}
 		n++
 	}
 	f.messages = append(f.messages, message)
 	f.records = append(f.records, n)
-	return ingest.Load{ID: 1, Product: product, Branch: branch, Message: message, State: ingest.Running}, nil
+	return catalog.Load{ID: 1, Product: product, Branch: branch, Message: message, State: catalog.Running}, nil
 }
 
-func (f *fakeLoader) List() []ingest.Load { return []ingest.Load{} }
+func (f *fakeLoader) List(context.Context) ([]catalog.Load, error) {
+	return []catalog.Load{}, f.err
+}
 
 func (f *fakeCatalog) Ping(context.Context) error { return f.err }
 
@@ -135,6 +167,10 @@ func TestRoutes(t *testing.T) {
 		{"example contract", "GET", "/v1/examples/shipment-contract", "", down, 200},
 		{"start a load", "POST", "/v1/products/shipments/branches/main/loads", `{"records":3}`, nil, 202},
 		{"loads", "GET", "/v1/loads", "", nil, 200},
+		{"quarantine", "GET", "/v1/loads/1/quarantine", "", nil, 200},
+		{"quarantine of an unknown load", "GET", "/v1/loads/9/quarantine", "", catalog.ErrNotFound, 404},
+		{"quarantine of something not a number", "GET", "/v1/loads/first/quarantine", "", nil, 404},
+		{"quarantine without a database", "GET", "/v1/loads/1/quarantine", "", down, 500},
 		{"console", "GET", "/", "", nil, 200},
 		{"console icon", "GET", "/icon.svg", "", nil, 200},
 		{"unknown path", "GET", "/nope", "", nil, 404},
@@ -143,7 +179,7 @@ func TestRoutes(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			f := &fakeCatalog{err: tt.catalogErr}
 			rec := httptest.NewRecorder()
-			Handler(f, &fakeLoader{}).ServeHTTP(rec, httptest.NewRequest(tt.method, tt.path, strings.NewReader(tt.body)))
+			Handler(f, &fakeLoader{}, &fakeQuarantine{}).ServeHTTP(rec, httptest.NewRequest(tt.method, tt.path, strings.NewReader(tt.body)))
 			if rec.Code != tt.want {
 				t.Fatalf("status = %d, want %d", rec.Code, tt.want)
 			}
@@ -166,7 +202,7 @@ func TestCreateBranchSource(t *testing.T) {
 	} {
 		f := &fakeCatalog{}
 		rec := httptest.NewRecorder()
-		Handler(f, &fakeLoader{}).ServeHTTP(rec, httptest.NewRequest("POST", "/v1/products/shipments/branches", strings.NewReader(body)))
+		Handler(f, &fakeLoader{}, &fakeQuarantine{}).ServeHTTP(rec, httptest.NewRequest("POST", "/v1/products/shipments/branches", strings.NewReader(body)))
 		if len(f.created) != 1 || f.created[0] != want {
 			t.Errorf("%s created %q, want %q", body, f.created, want)
 		}
@@ -178,7 +214,7 @@ func TestRejectsCrossSitePosts(t *testing.T) {
 	req := httptest.NewRequest("POST", "/v1/products", strings.NewReader(`{"name":"shipments"}`))
 	req.Header.Set("Sec-Fetch-Site", "cross-site")
 	rec := httptest.NewRecorder()
-	Handler(f, &fakeLoader{}).ServeHTTP(rec, req)
+	Handler(f, &fakeLoader{}, &fakeQuarantine{}).ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden || len(f.created) != 0 {
 		t.Fatalf("status = %d, created = %v; want 403 and nothing created", rec.Code, f.created)
 	}
@@ -187,7 +223,7 @@ func TestRejectsCrossSitePosts(t *testing.T) {
 func startLoad(l *fakeLoader, body string) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest("POST", "/v1/products/shipments/branches/main/loads", strings.NewReader(body))
-	Handler(&fakeCatalog{}, l).ServeHTTP(rec, req)
+	Handler(&fakeCatalog{}, l, &fakeQuarantine{}).ServeHTTP(rec, req)
 	return rec
 }
 
@@ -260,7 +296,7 @@ func TestPutContractInput(t *testing.T) {
 		f := &fakeCatalog{}
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest("PUT", "/v1/products/shipments/contract", strings.NewReader(tt.body))
-		Handler(f, &fakeLoader{}).ServeHTTP(rec, req)
+		Handler(f, &fakeLoader{}, &fakeQuarantine{}).ServeHTTP(rec, req)
 
 		var got struct{ Error string }
 		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
@@ -276,12 +312,111 @@ func TestPutContractInput(t *testing.T) {
 // The console offers the example as a starting point, so saving it unchanged must work.
 func TestExampleContractCanBeSaved(t *testing.T) {
 	f := &fakeCatalog{}
-	h := Handler(f, &fakeLoader{})
+	h := Handler(f, &fakeLoader{}, &fakeQuarantine{})
 	example := httptest.NewRecorder()
 	h.ServeHTTP(example, httptest.NewRequest("GET", "/v1/examples/shipment-contract", nil))
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("PUT", "/v1/products/shipments/contract", example.Body))
 	if rec.Code != http.StatusOK || len(f.put) != 1 || len(contract.Diff(f.put[0], synth.Contract())) != 0 {
 		t.Fatalf("status = %d, stored %v; want the generator's contract", rec.Code, f.put)
+	}
+}
+
+func TestListLoadsError(t *testing.T) {
+	rec := httptest.NewRecorder()
+	l := &fakeLoader{err: errors.New("dial tcp 10.0.0.5: refused")}
+	Handler(&fakeCatalog{}, l, &fakeQuarantine{}).ServeHTTP(rec, httptest.NewRequest("GET", "/v1/loads", nil))
+	if rec.Code != http.StatusInternalServerError || strings.Contains(rec.Body.String(), "10.0.0.5") {
+		t.Fatalf("status = %d, body %s; want 500 without the cause", rec.Code, rec.Body)
+	}
+}
+
+type quarantineAnswer struct {
+	Quarantined int64
+	Reasons     []catalog.Reason
+	Records     []quarantinedRecord
+}
+
+func getQuarantine(t *testing.T, c *fakeCatalog, q *fakeQuarantine) quarantineAnswer {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	Handler(c, &fakeLoader{}, q).ServeHTTP(rec, httptest.NewRequest("GET", "/v1/loads/1/quarantine", nil))
+	var got quarantineAnswer
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body %s", rec.Code, rec.Body)
+	}
+	return got
+}
+
+func TestQuarantineShowsFirstRecords(t *testing.T) {
+	c := &fakeCatalog{load: catalog.Load{Counts: catalog.Counts{Quarantined: 90}}}
+	q := &fakeQuarantine{files: map[string][]quarantine.Record{}}
+	position := int64(0)
+	for _, hash := range []string{"a", "b", "c", "d"} {
+		c.files = append(c.files, catalog.Object{Hash: hash})
+		size := 30
+		if hash == "b" {
+			size = 20 // so the limit falls exactly on the end of a file
+		}
+		for range size {
+			q.files[hash] = append(q.files[hash], quarantine.Record{Position: position, Data: []byte("{}")})
+			position++
+		}
+	}
+
+	got := getQuarantine(t, c, q)
+	if got.Quarantined != 90 || len(got.Records) != shownRecords {
+		t.Fatalf("total %d, shown %d; want 90 and %d", got.Quarantined, len(got.Records), shownRecords)
+	}
+	for i, record := range got.Records {
+		if record.Position != int64(i) {
+			t.Fatalf("record %d has position %d", i, record.Position)
+		}
+	}
+	if !slices.Equal(q.opened, []string{"a", "b"}) {
+		t.Fatalf("opened %v, want only a and b", q.opened)
+	}
+}
+
+func TestQuarantineWithoutRecords(t *testing.T) {
+	got := getQuarantine(t, &fakeCatalog{}, &fakeQuarantine{})
+	if got.Records == nil || got.Reasons == nil {
+		t.Fatalf("records %v, reasons %v; want empty lists, not null", got.Records, got.Reasons)
+	}
+}
+
+func TestQuarantineText(t *testing.T) {
+	full := strings.Repeat("a", shownBytes)
+	for _, tt := range []struct {
+		name, data, want string
+		truncated        bool
+	}{
+		{"short", `{"a":1}`, `{"a":1}`, false},
+		{"just fits", full, full, false},
+		{"one too long", full + "a", full, true},
+		{"cut inside a character", full[1:] + "€", full[1:], true},
+		{"invalid UTF-8", "a\xffb", "a\uFFFDb", false},
+		{"replacements count towards the limit", full[1:] + "\xff", full[1:], true},
+	} {
+		c := &fakeCatalog{files: []catalog.Object{{Hash: "a"}}}
+		q := &fakeQuarantine{files: map[string][]quarantine.Record{"a": {{Data: []byte(tt.data)}}}}
+		got := getQuarantine(t, c, q).Records[0]
+		if got.Text != tt.want || got.Truncated != tt.truncated || !utf8.ValidString(got.Text) {
+			t.Errorf("%s: %d bytes, truncated %v; want %d, %v", tt.name, len(got.Text), got.Truncated, len(tt.want), tt.truncated)
+		}
+	}
+}
+
+// A file that fails part way must not pass for a short list.
+func TestQuarantineReadError(t *testing.T) {
+	c := &fakeCatalog{files: []catalog.Object{{Hash: "a"}}}
+	q := &fakeQuarantine{
+		files: map[string][]quarantine.Record{"a": {{Data: []byte("{}")}}},
+		err:   errors.New("open /srv/data/a: permission denied"),
+	}
+	rec := httptest.NewRecorder()
+	Handler(c, &fakeLoader{}, q).ServeHTTP(rec, httptest.NewRequest("GET", "/v1/loads/1/quarantine", nil))
+	if rec.Code != http.StatusInternalServerError || strings.Contains(rec.Body.String(), "/srv/data") {
+		t.Fatalf("status = %d, body %s; want 500 without the cause", rec.Code, rec.Body)
 	}
 }

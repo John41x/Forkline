@@ -2,10 +2,12 @@ package ingest
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -16,19 +18,30 @@ import (
 	"github.com/John41x/Forkline/internal/synth"
 )
 
-// fakeCatalog holds one product, "parcels", with one branch, "main".
+// fakeCatalog holds one product, "parcels", with one branch, "main", and the stored loads.
 type fakeCatalog struct {
-	// append, if set, answers AppendToBranch.
-	append func(ctx context.Context, files []catalog.NewObject) (catalog.Appended, error)
+	// finish, if set, answers FinishLoad. It may call store.
+	finish func(ctx context.Context, load catalog.Load, files catalog.LoadFiles) error
+	// list, if set, is called by ListLoads around its read.
+	list   func(read func())
+	idErr  error
+	getErr error
 
-	mu      sync.Mutex
-	appends [][]catalog.NewObject
+	mu       sync.Mutex
+	lastID   int64
+	stored   map[int64]catalog.Load
+	finishes []finishCall
+}
+
+type finishCall struct {
+	load  catalog.Load
+	files catalog.LoadFiles
 }
 
 func (f *fakeCatalog) CurrentContract(_ context.Context, product string) (catalog.ContractVersion, error) {
 	switch product {
 	case "parcels":
-		return catalog.ContractVersion{ID: 1, ProductID: 7, Contract: synth.Contract()}, nil
+		return catalog.ContractVersion{ID: 3, ProductID: 7, Contract: synth.Contract()}, nil
 	case "bare":
 		return catalog.ContractVersion{}, catalog.ErrNoContract
 	}
@@ -42,27 +55,80 @@ func (f *fakeCatalog) GetBranch(_ context.Context, _ int64, name string) (catalo
 	return catalog.Branch{}, nil
 }
 
-func (f *fakeCatalog) AppendToBranch(ctx context.Context, productID int64, branch, _ string, files []catalog.NewObject) (catalog.Appended, error) {
-	if productID != 7 || branch != "main" {
-		return catalog.Appended{}, catalog.ErrNotFound
-	}
-	f.mu.Lock()
-	f.appends = append(f.appends, files)
-	f.mu.Unlock()
-	if f.append != nil {
-		return f.append(ctx, files)
-	}
-	var rows int64
-	for _, file := range files {
-		rows += file.RowCount
-	}
-	return catalog.Appended{Commit: &catalog.Commit{ID: 42}, Rows: rows}, nil
-}
-
-func (f *fakeCatalog) calls() int {
+func (f *fakeCatalog) NextLoadID(context.Context) (int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return len(f.appends)
+	f.lastID++
+	return f.lastID, f.idErr
+}
+
+func (f *fakeCatalog) FinishLoad(ctx context.Context, load catalog.Load, files catalog.LoadFiles) (catalog.Load, error) {
+	// A load must be stored even while stopping, but not wait for ever.
+	if _, limited := ctx.Deadline(); !limited || ctx.Err() != nil {
+		return catalog.Load{}, errors.New("unusable context")
+	}
+	f.mu.Lock()
+	f.finishes = append(f.finishes, finishCall{load, files})
+	f.mu.Unlock()
+	if f.finish != nil {
+		if err := f.finish(ctx, load, files); err != nil {
+			return catalog.Load{}, err
+		}
+	}
+	return f.store(load), nil
+}
+
+// store keeps the load as the database would.
+func (f *fakeCatalog) store(load catalog.Load) catalog.Load {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if load.State == catalog.Succeeded && load.Valid > 0 {
+		load.Added, load.CommitID = load.Valid, new(int64(42))
+	}
+	load.FinishedAt = new(time.Now().UTC())
+	if f.stored == nil {
+		f.stored = map[int64]catalog.Load{}
+	}
+	f.stored[load.ID] = load
+	return load
+}
+
+func (f *fakeCatalog) ListLoads(_ context.Context, limit int) ([]catalog.Load, error) {
+	var loads []catalog.Load
+	read := func() {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		loads = slices.SortedFunc(maps.Values(f.stored), func(a, b catalog.Load) int { return cmp.Compare(b.ID, a.ID) })
+		loads = loads[:min(limit, len(loads))]
+	}
+	if f.list != nil {
+		f.list(read)
+	} else {
+		read()
+	}
+	return loads, nil
+}
+
+func (f *fakeCatalog) GetLoad(ctx context.Context, id int64) (catalog.Load, []catalog.Object, error) {
+	if _, limited := ctx.Deadline(); !limited || ctx.Err() != nil {
+		return catalog.Load{}, nil, errors.New("unusable context")
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	load, ok := f.stored[id]
+	if f.getErr != nil {
+		return catalog.Load{}, nil, f.getErr
+	}
+	if !ok {
+		return catalog.Load{}, nil, catalog.ErrNotFound
+	}
+	return load, nil, nil
+}
+
+func (f *fakeCatalog) calls() []finishCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.finishes)
 }
 
 // gatedSource gives its records, then waits for the gate before ending with err.
@@ -99,7 +165,7 @@ func newLoader(t *testing.T, c Catalog) (*Loader, string) {
 	return l, dir
 }
 
-func start(t *testing.T, l *Loader, src Source) Load {
+func start(t *testing.T, l *Loader, src Source) catalog.Load {
 	t.Helper()
 	load, err := l.Start(context.Background(), "parcels", "main", "nightly", src)
 	if err != nil {
@@ -108,97 +174,106 @@ func start(t *testing.T, l *Loader, src Source) Load {
 	return load
 }
 
-func find(t *testing.T, l *Loader, id int64) Load {
+func list(t *testing.T, l *Loader) []catalog.Load {
 	t.Helper()
-	for _, load := range l.List() {
+	loads, err := l.List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return loads
+}
+
+func find(t *testing.T, l *Loader, id int64) catalog.Load {
+	t.Helper()
+	for _, load := range list(t, l) {
 		if load.ID == id {
 			return load
 		}
 	}
 	t.Fatalf("load %d is not listed", id)
-	return Load{}
+	return catalog.Load{}
 }
 
-func wait(t *testing.T, l *Loader, id int64) Load {
+// running reports whether the loader still counts the load as running.
+func running(l *Loader, id int64) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.ContainsFunc(l.loads, func(load *catalog.Load) bool {
+		return load.ID == id && load.State == catalog.Running
+	})
+}
+
+func wait(t *testing.T, l *Loader, id int64) catalog.Load {
 	t.Helper()
-	eventually(t, "the load to finish", func() bool { return find(t, l, id).State != Running })
+	eventually(t, "the load to finish", func() bool { return !running(l, id) })
 	load := find(t, l, id)
-	if load.FinishedAt == nil || load.FinishedAt.Before(load.StartedAt) {
-		t.Errorf("finished at %v, started at %v", load.FinishedAt, load.StartedAt)
+	if load.State == catalog.Running || load.FinishedAt == nil || load.FinishedAt.Before(load.StartedAt) {
+		t.Errorf("state %s, finished at %v, started at %v", load.State, load.FinishedAt, load.StartedAt)
+	}
+	if load.Read != load.Valid+load.Quarantined || load.Reasons == nil {
+		t.Errorf("counts %+v, reasons %v", load.Counts, load.Reasons)
 	}
 	return load
 }
 
+func rows(files []catalog.NewObject) (rows int64) {
+	for _, file := range files {
+		if file.Hash == "" || file.SizeBytes <= 0 {
+			return -1
+		}
+		rows += file.RowCount
+	}
+	return rows
+}
+
 func TestLoaderSucceeds(t *testing.T) {
+	t.Parallel()
 	c := &fakeCatalog{}
 	l, dir := newLoader(t, c)
-	if list := l.List(); list == nil || len(list) != 0 {
-		t.Fatalf("empty list is %#v", list)
+	if loads := list(t, l); loads == nil || len(loads) != 0 {
+		t.Fatalf("empty list is %#v", loads)
 	}
 	all, valid := generate(t, 1, 0.2, 100)
 	gate := make(chan struct{})
 	load := start(t, l, &gatedSource{records: all, gate: gate})
-	if load.ID != 1 || load.State != Running || load.FinishedAt != nil || load.CommitID != nil ||
-		load.Product != "parcels" || load.Branch != "main" || load.Message != "nightly" {
+	if load.ID != 1 || load.State != catalog.Running || load.FinishedAt != nil || load.CommitID != nil || load.Reasons == nil ||
+		load.Product != "parcels" || load.ProductID != 7 || load.ContractID != 3 || load.Branch != "main" || load.Message != "nightly" {
 		t.Errorf("started as %+v", load)
 	}
 	// Nine full batches are cut before the source ends, so counts show while running.
 	eventually(t, "progress", func() bool { return find(t, l, 1).Read >= 90 })
-	if got := find(t, l, 1).State; got != Running {
+	if got := find(t, l, 1).State; got != catalog.Running {
 		t.Errorf("state %s before the source ended", got)
 	}
 	close(gate)
 
 	done := wait(t, l, 1)
-	want := Counts{Read: 100, Valid: int64(len(valid)), Rejected: int64(100 - len(valid))}
-	if done.State != Succeeded || done.Counts != want || done.Added != want.Valid || done.Error != "" {
+	want := catalog.Counts{Read: 100, Valid: int64(len(valid)), Quarantined: int64(100 - len(valid))}
+	if done.State != catalog.Succeeded || done.Counts != want || done.Error != "" || done.ContractID != 3 {
 		t.Errorf("ended as %+v", done)
 	}
-	if done.CommitID == nil || *done.CommitID != 42 {
-		t.Fatalf("commit %v, want 42", done.CommitID)
+	var reasons int64
+	for _, r := range done.Reasons {
+		reasons += r.Records
 	}
-	var rows int64
-	for _, file := range c.appends[0] {
-		if file.Hash == "" || file.SizeBytes <= 0 {
-			t.Errorf("bad object %+v", file)
-		}
-		rows += file.RowCount
+	if reasons != want.Quarantined {
+		t.Errorf("reasons %v add up to %d, want %d", done.Reasons, reasons, want.Quarantined)
 	}
-	if c.calls() != 1 || rows != want.Valid {
-		t.Errorf("%d appends with %d rows", c.calls(), rows)
+	calls := c.calls()
+	if len(calls) != 1 || rows(calls[0].files.Valid) != want.Valid || rows(calls[0].files.Quarantined) != want.Quarantined {
+		t.Errorf("stored with %+v", calls)
 	}
-	// A caller cannot change what the loader holds.
-	*done.CommitID, *done.FinishedAt = 0, time.Time{}
-	if again := find(t, l, 1); *again.CommitID != 42 || again.FinishedAt.IsZero() {
-		t.Error("a snapshot shares memory with the loader")
+	if len(l.loads) != 0 {
+		t.Error("a stored load is still in memory")
 	}
 	checkNoTemp(t, dir)
 }
 
-func TestLoaderNothingValid(t *testing.T) {
+func TestLoaderStartChecks(t *testing.T) {
+	t.Parallel()
+	broken := errors.New("no IDs")
 	c := &fakeCatalog{}
 	l, _ := newLoader(t, c)
-	all, _ := generate(t, 1, 1, 30)
-	load := wait(t, l, start(t, l, &gatedSource{records: all}).ID)
-	if load.State != Succeeded || load.Rejected != 30 || load.CommitID != nil || c.calls() != 0 {
-		t.Errorf("ended as %+v after %d appends", load, c.calls())
-	}
-}
-
-func TestLoaderPassesDuplicatesThrough(t *testing.T) {
-	c := &fakeCatalog{append: func(context.Context, []catalog.NewObject) (catalog.Appended, error) {
-		return catalog.Appended{}, nil
-	}}
-	l, _ := newLoader(t, c)
-	all, _ := generate(t, 1, 0, 30)
-	load := wait(t, l, start(t, l, &gatedSource{records: all}).ID)
-	if load.State != Succeeded || load.Valid != 30 || load.Added != 0 || load.CommitID != nil {
-		t.Errorf("ended as %+v", load)
-	}
-}
-
-func TestLoaderStartChecks(t *testing.T) {
-	l, _ := newLoader(t, &fakeCatalog{})
 	for _, test := range []struct {
 		product, branch string
 		want            error
@@ -206,18 +281,23 @@ func TestLoaderStartChecks(t *testing.T) {
 		{"nothing", "main", catalog.ErrNotFound},
 		{"bare", "main", catalog.ErrNoContract},
 		{"parcels", "nothing", catalog.ErrNotFound},
+		{"parcels", "main", broken},
 	} {
+		if test.want == broken {
+			c.idErr = broken
+		}
 		_, err := l.Start(context.Background(), test.product, test.branch, "m", &gatedSource{})
 		if !errors.Is(err, test.want) {
 			t.Errorf("%s/%s: %v, want %v", test.product, test.branch, err, test.want)
 		}
 	}
-	if len(l.List()) != 0 {
+	if len(list(t, l)) != 0 {
 		t.Error("a refused load is listed")
 	}
 }
 
 func TestLoaderBusy(t *testing.T) {
+	t.Parallel()
 	l, _ := newLoader(t, &fakeCatalog{})
 	gate := make(chan struct{})
 	for range maxRunning {
@@ -233,19 +313,21 @@ func TestLoaderBusy(t *testing.T) {
 }
 
 func TestLoaderCloseDuringLoad(t *testing.T) {
+	t.Parallel()
 	c := &fakeCatalog{}
 	l, dir := newLoader(t, c)
-	all, _ := generate(t, 1, 0, 100)
+	all, _ := generate(t, 1, 0.2, 100)
 	load := start(t, l, &gatedSource{records: all, gate: make(chan struct{})})
-	eventually(t, "progress", func() bool { return find(t, l, load.ID).Read > 0 })
+	eventually(t, "progress", func() bool { return find(t, l, load.ID).Read >= 90 })
 	l.Close()
 
 	got := find(t, l, load.ID)
-	if got.State != Cancelled || got.FinishedAt == nil || got.CommitID != nil || got.Error != "" {
+	if got.State != catalog.Cancelled || got.CommitID != nil || got.Error != "" || got.Read != 90 {
 		t.Errorf("ended as %+v", got)
 	}
-	if c.calls() != 0 {
-		t.Error("a cancelled load was committed")
+	calls := c.calls()
+	if len(calls) != 1 || calls[0].load.State != catalog.Cancelled || calls[0].files.Valid != nil || calls[0].files.Quarantined != nil {
+		t.Errorf("stored with %+v", calls)
 	}
 	checkNoTemp(t, dir)
 	if _, err := l.Start(context.Background(), "parcels", "main", "m", &gatedSource{}); !errors.Is(err, ErrClosed) {
@@ -254,13 +336,14 @@ func TestLoaderCloseDuringLoad(t *testing.T) {
 }
 
 func TestLoaderParentCancelled(t *testing.T) {
+	t.Parallel()
 	st, _ := openStore(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	l := NewLoader(ctx, &fakeCatalog{}, st, Config{})
 	defer l.Close()
 	load := start(t, l, &gatedSource{gate: make(chan struct{})})
 	cancel()
-	if got := wait(t, l, load.ID); got.State != Cancelled {
+	if got := wait(t, l, load.ID); got.State != catalog.Cancelled {
 		t.Errorf("state %s, want cancelled", got.State)
 	}
 	if _, err := l.Start(context.Background(), "parcels", "main", "m", &gatedSource{}); !errors.Is(err, ErrClosed) {
@@ -269,14 +352,16 @@ func TestLoaderParentCancelled(t *testing.T) {
 }
 
 func TestLoaderCloseDuringCommit(t *testing.T) {
+	t.Parallel()
 	entered, release := make(chan struct{}), make(chan struct{})
-	c := &fakeCatalog{append: func(ctx context.Context, _ []catalog.NewObject) (catalog.Appended, error) {
+	c := &fakeCatalog{finish: func(ctx context.Context, load catalog.Load, _ catalog.LoadFiles) error {
+		// The loads started below, to see whether Close has begun, have no rows.
+		if load.Valid == 0 {
+			return nil
+		}
 		close(entered)
 		<-release
-		if _, limited := ctx.Deadline(); !limited {
-			return catalog.Appended{}, errors.New("commit has no time limit")
-		}
-		return catalog.Appended{Commit: &catalog.Commit{ID: 9}, Rows: 5}, ctx.Err()
+		return ctx.Err()
 	}}
 	l, _ := newLoader(t, c)
 	all, _ := generate(t, 1, 0, 5)
@@ -301,44 +386,129 @@ func TestLoaderCloseDuringCommit(t *testing.T) {
 	close(release)
 	<-closed
 	got := find(t, l, load.ID)
-	if got.State != Succeeded || got.CommitID == nil || *got.CommitID != 9 {
+	if got.State != catalog.Succeeded || got.CommitID == nil {
 		t.Errorf("ended as %+v", got)
 	}
 }
 
-func TestLoaderFailureHidesCause(t *testing.T) {
+// captureLog collects what is logged until the test ends. Tests that use it cannot be parallel.
+func captureLog(t *testing.T) *bytes.Buffer {
 	var log bytes.Buffer
 	old := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
-	defer slog.SetDefault(old)
+	t.Cleanup(func() { slog.SetDefault(old) })
+	return &log
+}
 
-	secret := errors.New("password rejected for host db.invalid")
-	all, _ := generate(t, 1, 0, 25)
-	for name, test := range map[string]struct {
-		catalog *fakeCatalog
-		src     Source
-	}{
-		"source": {&fakeCatalog{}, &gatedSource{records: all, err: secret}},
-		"commit": {&fakeCatalog{append: func(context.Context, []catalog.NewObject) (catalog.Appended, error) {
-			return catalog.Appended{}, secret
-		}}, &gatedSource{records: all}},
-	} {
-		log.Reset()
-		l, dir := newLoader(t, test.catalog)
-		load := wait(t, l, start(t, l, test.src).ID)
-		// Close first, so that nothing is still writing to the log.
-		l.Close()
-		if load.State != Failed || load.Error != "the load failed; the server log has the cause" || load.CommitID != nil {
-			t.Errorf("%s: ended as %+v", name, load)
+const hidden = "the load failed; the server log has the cause"
+
+var secret = errors.New("password rejected for host db.invalid")
+
+func TestLoaderStoresFailures(t *testing.T) {
+	log := captureLog(t)
+	c := &fakeCatalog{}
+	l, dir := newLoader(t, c)
+	all, _ := generate(t, 1, 0.2, 25)
+	load := wait(t, l, start(t, l, &gatedSource{records: all, err: secret}).ID)
+	// Close first, so that nothing is still writing to the log.
+	l.Close()
+	if load.State != catalog.Failed || load.Error != hidden || load.CommitID != nil {
+		t.Errorf("ended as %+v", load)
+	}
+	calls := c.calls()
+	if len(calls) != 1 || calls[0].load.State != catalog.Failed || calls[0].files.Valid != nil || calls[0].files.Quarantined != nil {
+		t.Errorf("stored with %+v", calls)
+	}
+	if !strings.Contains(log.String(), secret.Error()) {
+		t.Error("the cause is not logged")
+	}
+	checkNoTemp(t, dir)
+}
+
+// The database committed, but the loader was told otherwise.
+func TestLoaderCommittedDespiteError(t *testing.T) {
+	log := captureLog(t)
+	c := &fakeCatalog{}
+	c.finish = func(_ context.Context, load catalog.Load, _ catalog.LoadFiles) error {
+		c.store(load)
+		return context.DeadlineExceeded
+	}
+	l, _ := newLoader(t, c)
+	all, _ := generate(t, 1, 0.2, 25)
+	load := wait(t, l, start(t, l, &gatedSource{records: all}).ID)
+	l.Close()
+	if load.State != catalog.Succeeded || load.Error != "" || load.CommitID == nil {
+		t.Errorf("ended as %+v", load)
+	}
+	if len(c.calls()) != 1 || len(l.loads) != 0 || log.Len() != 0 {
+		t.Errorf("%d calls, %d in memory, log %q", len(c.calls()), len(l.loads), log)
+	}
+}
+
+// The commit did not happen, also while shutting down, when it must not read as cancelled.
+func TestLoaderCommitFails(t *testing.T) {
+	log := captureLog(t)
+	entered, release := make(chan struct{}), make(chan struct{})
+	c := &fakeCatalog{finish: func(_ context.Context, load catalog.Load, _ catalog.LoadFiles) error {
+		if load.State != catalog.Succeeded {
+			return nil
 		}
-		if !strings.Contains(log.String(), secret.Error()) {
-			t.Errorf("%s: the cause is not logged", name)
+		close(entered)
+		<-release
+		return secret
+	}}
+	l, _ := newLoader(t, c)
+	all, _ := generate(t, 1, 0.2, 25)
+	id := start(t, l, &gatedSource{records: all}).ID
+	<-entered
+	l.cancel()
+	close(release)
+	load := wait(t, l, id)
+	l.Close()
+
+	if load.State != catalog.Failed || load.Error != hidden || load.CommitID != nil || load.Added != 0 ||
+		load.Read != 25 || len(load.Reasons) == 0 {
+		t.Errorf("ended as %+v", load)
+	}
+	calls := c.calls()
+	if len(calls) != 2 || calls[1].load.State != catalog.Failed || calls[1].files.Valid != nil || calls[1].files.Quarantined != nil {
+		t.Errorf("stored with %+v", calls)
+	}
+	if len(l.loads) != 0 || !strings.Contains(log.String(), secret.Error()) {
+		t.Errorf("%d in memory, log %q", len(l.loads), log)
+	}
+}
+
+// With the database gone, the latest loads are still listed from memory.
+func TestLoaderCannotStore(t *testing.T) {
+	log := captureLog(t)
+	c := &fakeCatalog{
+		finish: func(context.Context, catalog.Load, catalog.LoadFiles) error { return secret },
+		getErr: secret,
+	}
+	l, _ := newLoader(t, c)
+	gate := make(chan struct{})
+	stuck := start(t, l, &gatedSource{gate: gate})
+	all, _ := generate(t, 1, 0, 3)
+	for range keptLoads + 3 {
+		load := wait(t, l, start(t, l, &gatedSource{records: all}).ID)
+		if load.State != catalog.Failed || load.Error != hidden || load.CommitID != nil || load.Valid != 3 {
+			t.Fatalf("ended as %+v", load)
 		}
-		checkNoTemp(t, dir)
+	}
+	loads := list(t, l)
+	if len(loads) != keptLoads+1 || loads[0].ID != int64(keptLoads+4) || loads[keptLoads].ID != stuck.ID || len(l.loads) != keptLoads+1 {
+		t.Errorf("%d listed, %d in memory", len(loads), len(l.loads))
+	}
+	close(gate)
+	l.Close()
+	if !strings.Contains(log.String(), "load not stored") {
+		t.Error("the loss is not logged")
 	}
 }
 
 func TestLoaderHistory(t *testing.T) {
+	t.Parallel()
 	l, _ := newLoader(t, &fakeCatalog{})
 	gate := make(chan struct{})
 	defer close(gate)
@@ -347,16 +517,48 @@ func TestLoaderHistory(t *testing.T) {
 		wait(t, l, start(t, l, &gatedSource{}).ID)
 	}
 	var ids []int64
-	for _, load := range l.List() {
+	for _, load := range list(t, l) {
 		ids = append(ids, load.ID)
 	}
 	var want []int64
-	// The newest, then the running one, which is older than any that were dropped.
-	for id := int64(keptLoads + 6); id > 7; id-- {
+	// The newest, then the running one, which is older than any that were left out.
+	for id := int64(keptLoads + 6); id > 6; id-- {
 		want = append(want, id)
 	}
 	want = append(want, stuck.ID)
 	if !slices.Equal(ids, want) {
 		t.Errorf("listed %v, want %v", ids, want)
+	}
+}
+
+// A load that finishes in the middle of List is listed once, wherever the catalog read falls.
+func TestLoaderListWhileFinishing(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name       string
+		readBefore bool
+		want       catalog.LoadState
+	}{
+		{"catalog read before the end", true, catalog.Running},
+		{"catalog read after the end", false, catalog.Succeeded},
+	} {
+		c := &fakeCatalog{}
+		l, _ := newLoader(t, c)
+		gate := make(chan struct{})
+		id := start(t, l, &gatedSource{gate: gate}).ID
+		c.list = func(read func()) {
+			if test.readBefore {
+				read()
+			}
+			close(gate)
+			eventually(t, "the load to leave memory", func() bool { return !running(l, id) })
+			if !test.readBefore {
+				read()
+			}
+		}
+		loads := list(t, l)
+		if len(loads) != 1 || loads[0].ID != id || loads[0].State != test.want {
+			t.Errorf("%s: listed %+v", test.name, loads)
+		}
 	}
 }

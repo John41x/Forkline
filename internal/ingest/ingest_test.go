@@ -2,18 +2,24 @@ package ingest
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/John41x/Forkline/internal/catalog"
+	"github.com/John41x/Forkline/internal/contract"
+	"github.com/John41x/Forkline/internal/quarantine"
 	"github.com/John41x/Forkline/internal/store"
 	"github.com/John41x/Forkline/internal/synth"
 	"github.com/parquet-go/parquet-go"
@@ -91,21 +97,200 @@ func eventually(t testing.TB, what string, ok func() bool) {
 	}
 }
 
-func TestRunCounts(t *testing.T) {
+// The row and record shapes of the synth contract.
+type sourceRow struct {
+	ShipmentID  string     `json:"shipment_id"`
+	OrderID     int64      `json:"order_id"`
+	Carrier     string     `json:"carrier"`
+	Status      string     `json:"status"`
+	Origin      string     `json:"origin"`
+	Destination string     `json:"destination"`
+	WeightKG    float64    `json:"weight_kg"`
+	Pieces      int64      `json:"pieces"`
+	Hazardous   bool       `json:"hazardous"`
+	ShippedAt   time.Time  `json:"shipped_at"`
+	DeliveredAt *time.Time `json:"delivered_at"`
+}
+
+type storedRow struct {
+	ShipmentID  string  `parquet:"shipment_id"`
+	OrderID     int64   `parquet:"order_id"`
+	Carrier     string  `parquet:"carrier"`
+	Status      string  `parquet:"status"`
+	Origin      string  `parquet:"origin"`
+	Destination string  `parquet:"destination"`
+	WeightKG    float64 `parquet:"weight_kg"`
+	Pieces      int64   `parquet:"pieces"`
+	Hazardous   bool    `parquet:"hazardous"`
+	ShippedAt   int64   `parquet:"shipped_at"`
+	DeliveredAt *int64  `parquet:"delivered_at,optional"`
+}
+
+// input is a record and the violations it must be quarantined for, none if it is valid.
+type input struct {
+	data  []byte
+	fault []contract.Violation
+}
+
+// mixed returns synth records with some that only raw bytes can express among them.
+func mixed(t testing.TB, seed uint64, faultRate float64, n int) []input {
+	t.Helper()
+	g, err := synth.New(synth.Config{Seed: seed, FaultRate: faultRate})
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid, err := synth.New(synth.Config{Seed: seed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	malformed := []contract.Violation{{Rule: contract.Malformed}}
+	var inputs []input
+	for i := range n {
+		r, whole := g.Next(), valid.Next().JSON
+		in := input{data: r.JSON}
+		if r.Fault != nil {
+			in.fault = []contract.Violation{*r.Fault}
+		}
+		switch (uint64(i) + seed%11) % 11 {
+		case 3:
+			in = input{[]byte{0xff, 0xfe, 0x00}, malformed}
+		case 5:
+			in = input{[]byte("{\"shipment_id\":\"\xff\"}"), malformed}
+		case 7:
+			in = input{[]byte{}, malformed}
+		case 9:
+			data := append(slices.Clone(whole[:len(whole)-1]), `,"a\u0000b":1}`...)
+			in = input{data, []contract.Violation{{Column: "a\x00b", Rule: contract.Unexpected}}}
+		}
+		inputs = append(inputs, in)
+	}
+	return inputs
+}
+
+func records(inputs []input) [][]byte {
+	data := make([][]byte, len(inputs))
+	for i, in := range inputs {
+		data[i] = in.data
+	}
+	return data
+}
+
+// checkRun asserts that the files of a result hold every input exactly once, in order,
+// as a row or as a quarantined record, and that the counts and reasons agree.
+func checkRun(t interface {
+	Helper()
+	Fatalf(string, ...any)
+}, st *store.Store, inputs []input, result Result, batchRecords int) {
+	t.Helper()
+	var rows []storedRow
+	for _, file := range result.Files {
+		path, err := st.Path(file.Hash)
+		if err != nil {
+			t.Fatalf("%v", err)
+		}
+		content, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("%v", err)
+		}
+		got, err := parquet.Read[storedRow](bytes.NewReader(content), int64(len(content)))
+		if err != nil {
+			t.Fatalf("%v", err)
+		}
+		if int64(len(got)) != file.Rows || file.Rows < 1 || file.Rows > int64(batchRecords) {
+			t.Fatalf("a file has %d rows, said to be %d, with batches of %d", len(got), file.Rows, batchRecords)
+		}
+		rows = append(rows, got...)
+	}
+	var bad []quarantine.Record
+	for _, file := range result.Quarantined {
+		before := len(bad)
+		for r, err := range quarantine.Read(st, file.Hash) {
+			if err != nil {
+				t.Fatalf("%v", err)
+			}
+			bad = append(bad, r)
+		}
+		if n := int64(len(bad) - before); n != file.Rows || n < 1 || n > int64(batchRecords) {
+			t.Fatalf("a quarantine file has %d records, said to be %d", n, file.Rows)
+		}
+	}
+
+	want := catalog.Counts{Read: int64(len(inputs)), Valid: int64(len(rows)), Quarantined: int64(len(bad))}
+	if result.Counts != want || want.Read != want.Valid+want.Quarantined {
+		t.Fatalf("counts %+v, files and source give %+v", result.Counts, want)
+	}
+	reasons := map[contract.Violation]int64{}
+	for i, in := range inputs {
+		if in.fault == nil {
+			if len(rows) == 0 || !sameRow(in.data, rows[0]) {
+				t.Fatalf("record %d is valid and is not the next row", i)
+			}
+			rows = rows[1:]
+			continue
+		}
+		if len(bad) == 0 || bad[0].Position != int64(i) || !bytes.Equal(bad[0].Data, in.data) ||
+			!slices.Equal(bad[0].Violations, in.fault) {
+			t.Fatalf("record %d, %q with %v, is not the next quarantined one", i, in.data, in.fault)
+		}
+		bad = bad[1:]
+		for _, v := range in.fault {
+			reasons[v]++
+		}
+	}
+	if result.Reasons == nil || len(result.Reasons) != len(reasons) {
+		t.Fatalf("reasons %v, want %v", result.Reasons, reasons)
+	}
+	for i, r := range result.Reasons {
+		if reasons[r.Violation] != r.Records {
+			t.Fatalf("reason %+v, want %d records", r, reasons[r.Violation])
+		}
+		if i == 0 {
+			continue
+		}
+		p := result.Reasons[i-1]
+		if cmp.Or(cmp.Compare(r.Records, p.Records), cmp.Compare(p.Column, r.Column), cmp.Compare(p.Rule, r.Rule)) >= 0 {
+			t.Fatalf("reasons out of order: %+v before %+v", p, r)
+		}
+	}
+}
+
+// sameRow reports whether the row holds the values of the record.
+func sameRow(data []byte, got storedRow) bool {
+	var r sourceRow
+	if err := json.Unmarshal(data, &r); err != nil {
+		return false
+	}
+	var delivered int64
+	if got.DeliveredAt != nil {
+		delivered = *got.DeliveredAt
+	}
+	if (r.DeliveredAt == nil) != (got.DeliveredAt == nil) || r.DeliveredAt != nil && r.DeliveredAt.UnixMicro() != delivered {
+		return false
+	}
+	got.DeliveredAt = nil
+	return got == storedRow{
+		r.ShipmentID, r.OrderID, r.Carrier, r.Status, r.Origin, r.Destination,
+		r.WeightKG, r.Pieces, r.Hazardous, r.ShippedAt.UnixMicro(), nil,
+	}
+}
+
+// Every record ends up in exactly one place: valid + quarantined == ingested.
+func TestRunKeepsEveryRecord(t *testing.T) {
+	t.Parallel()
 	st, dir := openStore(t)
 	rapid.Check(t, func(rt *rapid.T) {
-		n := rapid.IntRange(0, 100).Draw(rt, "records")
+		// Batches are not tiny, as every file costs two disk syncs.
 		cfg := Config{
 			Workers:      rapid.IntRange(1, 6).Draw(rt, "workers"),
-			BatchRecords: rapid.IntRange(1, 40).Draw(rt, "batch records"),
-			BatchBytes:   rapid.IntRange(1, 8_000).Draw(rt, "batch bytes"),
+			BatchRecords: rapid.IntRange(8, 40).Draw(rt, "batch records"),
+			BatchBytes:   rapid.IntRange(2_000, 10_000).Draw(rt, "batch bytes"),
 		}
 		rate := rapid.SampledFrom([]float64{0, 0.1, 0.9, 1}).Draw(rt, "fault rate")
-		all, valid := generate(t, rapid.Uint64().Draw(rt, "seed"), rate, n)
+		inputs := mixed(t, rapid.Uint64().Draw(rt, "seed"), rate, rapid.IntRange(0, 60).Draw(rt, "records"))
 
-		var last Counts
-		result, err := Run(context.Background(), &sliceSource{records: all}, synth.Contract(), st, cfg, func(c Counts) {
-			if c.Read <= last.Read || c.Read != c.Valid+c.Rejected {
+		var last catalog.Counts
+		result, err := Run(context.Background(), &sliceSource{records: records(inputs)}, synth.Contract(), st, cfg, func(c catalog.Counts) {
+			if c.Read <= last.Read || c.Read != c.Valid+c.Quarantined {
 				rt.Errorf("progress went from %+v to %+v", last, c)
 			}
 			last = c
@@ -113,25 +298,82 @@ func TestRunCounts(t *testing.T) {
 		if err != nil {
 			rt.Fatal(err)
 		}
-		want := Counts{Read: int64(n), Valid: int64(len(valid)), Rejected: int64(n - len(valid))}
-		if result.Counts != want || last != want {
-			rt.Fatalf("counts %+v, last progress %+v, want %+v", result.Counts, last, want)
+		if result.Counts != last {
+			rt.Fatalf("counts %+v, last progress %+v", result.Counts, last)
 		}
-		var rows int64
-		for _, file := range result.Files {
-			if file.Rows < 1 || file.Rows > int64(cfg.BatchRecords) {
-				rt.Fatalf("a file has %d rows with batches of %d", file.Rows, cfg.BatchRecords)
-			}
-			rows += file.Rows
-		}
-		if rows != want.Valid {
-			rt.Fatalf("files hold %d rows, want %d", rows, want.Valid)
-		}
+		checkRun(rt, st, inputs, result, cfg.BatchRecords)
 	})
 	checkNoTemp(t, dir)
 }
 
+// The same, with batches large and many enough for workers to overtake each other.
+func TestRunKeepsOrder(t *testing.T) {
+	t.Parallel()
+	st, _ := openStore(t)
+	inputs := mixed(t, 3, 0.3, 1000)
+	result, err := Run(context.Background(), &sliceSource{records: records(inputs)}, synth.Contract(), st, Config{Workers: 4, BatchRecords: 70}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkRun(t, st, inputs, result, 70)
+}
+
+func TestRunReasonLimits(t *testing.T) {
+	t.Parallel()
+	_, valid := generate(t, 1, 0, 1)
+	with := func(name string) []byte {
+		quoted, err := json.Marshal(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data := slices.Clone(valid[0][:len(valid[0])-1])
+		return append(append(append(data, ','), quoted...), ":1}"...)
+	}
+	reasons := func(data [][]byte) []catalog.Reason {
+		st, _ := openStore(t)
+		result, err := Run(context.Background(), &sliceSource{records: data}, synth.Contract(), st, Config{Workers: 4, BatchRecords: 100}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result.Reasons
+	}
+	unexpected := func(name string, records int64) catalog.Reason {
+		return catalog.Reason{Violation: contract.Violation{Column: name, Rule: contract.Unexpected}, Records: records}
+	}
+
+	t.Run("long names", func(t *testing.T) {
+		exact := strings.Repeat("a", 200)
+		got := reasons([][]byte{
+			with(exact), with(exact + "b"), with(exact + "c"),
+			// The character that starts at byte 199 does not fit.
+			with("x" + strings.Repeat("é", 150)),
+		})
+		want := []catalog.Reason{unexpected(exact, 3), unexpected("x"+strings.Repeat("é", 99), 1)}
+		if !slices.Equal(got, want) {
+			t.Errorf("reasons %v, want %v", got, want)
+		}
+	})
+
+	t.Run("many pairs", func(t *testing.T) {
+		var data [][]byte
+		for i := range 1200 {
+			data = append(data, with(fmt.Sprintf("extra-%04d", i)))
+		}
+		// A pair that is already kept still counts under its own name.
+		data = append(data, with("extra-0000"))
+		got := reasons(data)
+		want := []catalog.Reason{unexpected("", 200), unexpected("extra-0000", 2)}
+		for i := 1; i < 1000; i++ {
+			want = append(want, unexpected(fmt.Sprintf("extra-%04d", i), 1))
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("%d reasons starting %v", len(got), got[:min(3, len(got))])
+		}
+	})
+}
+
 func TestRunBatchBytes(t *testing.T) {
+	t.Parallel()
 	st, _ := openStore(t)
 	all, _ := generate(t, 1, 0, 10)
 	rows := func(limit int) []int64 {
@@ -160,119 +402,41 @@ func TestRunBatchBytes(t *testing.T) {
 }
 
 func TestRunSameFilesWithAnyWorkers(t *testing.T) {
-	all, _ := generate(t, 2, 0.2, 5000)
-	hashes := func(workers int) []string {
+	t.Parallel()
+	data := records(mixed(t, 2, 0.2, 1000))
+	run := func(workers int) Result {
 		st, _ := openStore(t)
-		cfg := Config{Workers: workers, BatchRecords: 50}
-		result, err := Run(context.Background(), &sliceSource{records: all}, synth.Contract(), st, cfg, nil)
+		result, err := Run(context.Background(), &sliceSource{records: data}, synth.Contract(), st, Config{Workers: workers, BatchRecords: 40}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		var hashes []string
-		for _, file := range result.Files {
-			hashes = append(hashes, file.Hash)
-		}
-		return hashes
+		return result
 	}
-	one := hashes(1)
-	if len(one) != 100 {
-		t.Fatalf("%d files, want 100", len(one))
+	one, eight := run(1), run(8)
+	if len(one.Files) != 25 || len(one.Quarantined) != 25 {
+		t.Fatalf("%d files and %d quarantine files, want 25 of each", len(one.Files), len(one.Quarantined))
 	}
-	if eight := hashes(8); !slices.Equal(one, eight) {
+	if !slices.Equal(one.Files, eight.Files) || !slices.Equal(one.Quarantined, eight.Quarantined) {
 		t.Error("the files of 1 and 8 workers differ")
 	}
-}
-
-func TestRunContents(t *testing.T) {
-	type record struct {
-		ShipmentID  string     `json:"shipment_id"`
-		OrderID     int64      `json:"order_id"`
-		Carrier     string     `json:"carrier"`
-		Status      string     `json:"status"`
-		Origin      string     `json:"origin"`
-		Destination string     `json:"destination"`
-		WeightKG    float64    `json:"weight_kg"`
-		Pieces      int64      `json:"pieces"`
-		Hazardous   bool       `json:"hazardous"`
-		ShippedAt   time.Time  `json:"shipped_at"`
-		DeliveredAt *time.Time `json:"delivered_at"`
-	}
-	type row struct {
-		ShipmentID  string  `parquet:"shipment_id"`
-		OrderID     int64   `parquet:"order_id"`
-		Carrier     string  `parquet:"carrier"`
-		Status      string  `parquet:"status"`
-		Origin      string  `parquet:"origin"`
-		Destination string  `parquet:"destination"`
-		WeightKG    float64 `parquet:"weight_kg"`
-		Pieces      int64   `parquet:"pieces"`
-		Hazardous   bool    `parquet:"hazardous"`
-		ShippedAt   int64   `parquet:"shipped_at"`
-		DeliveredAt *int64  `parquet:"delivered_at,optional"`
-	}
-
-	st, _ := openStore(t)
-	all, valid := generate(t, 3, 0.3, 2000)
-	result, err := Run(context.Background(), &sliceSource{records: all}, synth.Contract(), st, Config{Workers: 4, BatchRecords: 70}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	var got []row
-	for _, file := range result.Files {
-		path, err := st.Path(file.Hash)
-		if err != nil {
-			t.Fatal(err)
-		}
-		content, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		rows, err := parquet.Read[row](bytes.NewReader(content), int64(len(content)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		got = append(got, rows...)
-	}
-	if len(got) != len(valid) {
-		t.Fatalf("%d rows, want %d", len(got), len(valid))
-	}
-	for i, data := range valid {
-		var r record
-		if err := json.Unmarshal(data, &r); err != nil {
-			t.Fatal(err)
-		}
-		want := row{
-			r.ShipmentID, r.OrderID, r.Carrier, r.Status, r.Origin, r.Destination,
-			r.WeightKG, r.Pieces, r.Hazardous, r.ShippedAt.UnixMicro(), nil,
-		}
-		g := got[i]
-		if r.DeliveredAt != nil {
-			if g.DeliveredAt == nil || *g.DeliveredAt != r.DeliveredAt.UnixMicro() {
-				t.Fatalf("row %d: wrong delivered_at", i)
-			}
-		} else if g.DeliveredAt != nil {
-			t.Fatalf("row %d: delivered_at should be null", i)
-		}
-		g.DeliveredAt = nil
-		if g != want {
-			t.Fatalf("row %d is %+v, want %+v", i, g, want)
-		}
+	if one.Counts != eight.Counts || !slices.Equal(one.Reasons, eight.Reasons) {
+		t.Error("the counts or reasons of 1 and 8 workers differ")
 	}
 }
 
 func TestRunBackpressure(t *testing.T) {
+	t.Parallel()
 	for _, workers := range []int{1, 4} {
 		st, _ := openStore(t)
 		const perBatch = 10
 		limit := int64((2*workers + 1) * perBatch)
-		all, _ := generate(t, 4, 0, int(limit)*10)
+		all, _ := generate(t, 4, 0, int(limit)*3)
 		src := &sliceSource{records: all}
 		release := make(chan struct{})
 		done := make(chan error, 1)
 		go func() {
 			_, err := Run(context.Background(), src, synth.Contract(), st,
-				Config{Workers: workers, BatchRecords: perBatch}, func(Counts) { <-release })
+				Config{Workers: workers, BatchRecords: perBatch}, func(catalog.Counts) { <-release })
 			done <- err
 		}()
 		eventually(t, "the reader to fill up", func() bool { return src.read.Load() >= limit })
@@ -293,7 +457,8 @@ func TestRunBackpressure(t *testing.T) {
 
 func TestRunStops(t *testing.T) {
 	const perBatch = 5000
-	all, _ := generate(t, 5, 0, 4*perBatch)
+	// Half are faulty, so that both files of a batch are open when the run stops.
+	all, _ := generate(t, 5, 0.5, 4*perBatch)
 	broken := errors.New("broken source")
 	reason := errors.New("operator said stop")
 
@@ -320,7 +485,7 @@ func TestRunStops(t *testing.T) {
 				// Stop while a worker is part way through a file.
 				eventually(t, "a temp file", func() bool {
 					entries, err := os.ReadDir(filepath.Join(dir, "tmp"))
-					return err == nil && len(entries) > 0
+					return err == nil && len(entries) >= 2
 				})
 				return test.stop(cancel)
 			}}
@@ -330,7 +495,7 @@ func TestRunStops(t *testing.T) {
 					t.Errorf("error %v, want %v", err, want)
 				}
 			}
-			if result.Read != 0 || result.Files != nil {
+			if result.Read != 0 || result.Files != nil || result.Quarantined != nil {
 				t.Errorf("a failed run returned %+v", result)
 			}
 			checkNoTemp(t, dir)
@@ -353,7 +518,7 @@ func TestRunCancelWhileReaderWaits(t *testing.T) {
 	src := &sliceSource{records: all}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	_, err := Run(ctx, src, synth.Contract(), st, Config{Workers: 1, BatchRecords: 10}, func(Counts) {
+	_, err := Run(ctx, src, synth.Contract(), st, Config{Workers: 1, BatchRecords: 10}, func(catalog.Counts) {
 		eventually(t, "the reader to fill up", func() bool { return src.read.Load() >= 30 })
 		cancel()
 	})
@@ -366,6 +531,7 @@ func TestRunCancelWhileReaderWaits(t *testing.T) {
 
 // A source that ignores the context is not read any further after a cancellation.
 func TestRunCancelStopsReading(t *testing.T) {
+	t.Parallel()
 	st, _ := openStore(t)
 	all, _ := generate(t, 9, 0, 100)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -386,11 +552,12 @@ func TestRunCancelStopsReading(t *testing.T) {
 
 // A cancellation that arrives after the last batch must not give a success.
 func TestRunCancelAtTheEnd(t *testing.T) {
+	t.Parallel()
 	st, _ := openStore(t)
 	all, _ := generate(t, 7, 0, 10)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	_, err := Run(ctx, &sliceSource{records: all}, synth.Contract(), st, Config{Workers: 1}, func(Counts) { cancel() })
+	_, err := Run(ctx, &sliceSource{records: all}, synth.Contract(), st, Config{Workers: 1}, func(catalog.Counts) { cancel() })
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("error %v, want context.Canceled", err)
 	}
