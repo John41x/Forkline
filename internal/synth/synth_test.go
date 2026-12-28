@@ -126,7 +126,7 @@ func TestOutputIsPinned(t *testing.T) {
 	for _, record := range generate(t, Config{Seed: 7, FaultRate: 0.3}, 2000) {
 		h.Write(append(record.JSON, '\n'))
 	}
-	const want = "ae13e734d54d9090523033221ad5eeb7fc715b70a5ada4f51f0c9198dec21cf2"
+	const want = "3e21b04441ed147f7e035ee0a5f3994728114885acae3889a6dd025fb618acd2"
 	if got := hex.EncodeToString(h.Sum(nil)); got != want {
 		t.Fatalf("hash = %s, want %s", got, want)
 	}

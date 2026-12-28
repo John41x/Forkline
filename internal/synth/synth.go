@@ -14,7 +14,7 @@ import (
 )
 
 var (
-	carriers = []string{"maersk", "dhl", "fedex", "ups", "dbschenker"}
+	carriers = []string{"carrier-a", "carrier-b", "carrier-c", "carrier-d", "carrier-e"}
 	statuses = []string{"created", "in_transit", "delivered", "returned"}
 	sites    = []string{"NLRTM", "DEHAM", "SGSIN", "CNSHA", "USLAX", "WH-LEEDS", "WH-LYON", "WH-DALLAS"}
 	rules    = []contract.Rule{
