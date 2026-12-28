@@ -1,4 +1,6 @@
-.PHONY: build test vet fmt-check check run
+DATABASE_URL ?= postgres://forkline:forkline@127.0.0.1:5432/forkline?sslmode=disable
+
+.PHONY: build test vet fmt-check check up down run
 
 build:
 	go build -o bin/forkline ./cmd/forkline
@@ -14,5 +16,11 @@ fmt-check:
 
 check: fmt-check vet test
 
-run: build
-	./bin/forkline
+up:
+	docker compose up -d --wait
+
+down:
+	docker compose down
+
+run: build up
+	FORKLINE_DATABASE_URL="$(DATABASE_URL)" ./bin/forkline
