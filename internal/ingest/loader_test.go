@@ -240,7 +240,7 @@ func TestLoaderSucceeds(t *testing.T) {
 		load.Product != "parcels" || load.ProductID != 7 || load.ContractID != 3 || load.Branch != "main" || load.Message != "nightly" {
 		t.Errorf("started as %+v", load)
 	}
-	// Nine full batches are cut before the source ends, so counts show while running.
+	// Full batches are cut before the source ends, so counts show while running.
 	eventually(t, "progress", func() bool { return find(t, l, 1).Read >= 90 })
 	if got := find(t, l, 1).State; got != catalog.Running {
 		t.Errorf("state %s before the source ended", got)
@@ -316,7 +316,8 @@ func TestLoaderCloseDuringLoad(t *testing.T) {
 	t.Parallel()
 	c := &fakeCatalog{}
 	l, dir := newLoader(t, c)
-	all, _ := generate(t, 1, 0.2, 100)
+	// Nine full batches are cut, and five records wait for the source to end.
+	all, _ := generate(t, 1, 0.2, 95)
 	load := start(t, l, &gatedSource{records: all, gate: make(chan struct{})})
 	eventually(t, "progress", func() bool { return find(t, l, load.ID).Read >= 90 })
 	l.Close()
