@@ -15,11 +15,6 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-const (
-	foreignKeyViolation = "23503"
-	checkViolation      = "23514"
-)
-
 // startPostgres returns the URL of an empty, disposable database.
 func startPostgres(t *testing.T) string {
 	t.Helper()

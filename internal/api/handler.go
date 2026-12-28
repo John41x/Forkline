@@ -13,7 +13,10 @@ import (
 	"github.com/John41x/Forkline/internal/ui"
 )
 
-const maxBodyBytes = 1 << 20
+const (
+	maxBodyBytes = 1 << 20
+	historyLimit = 50
+)
 
 var productName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
 
@@ -22,6 +25,7 @@ type Catalog interface {
 	Ping(ctx context.Context) error
 	CreateProduct(ctx context.Context, name string) (catalog.Product, error)
 	ListProducts(ctx context.Context) ([]catalog.Product, error)
+	BranchHistory(ctx context.Context, product, branch string, limit int) ([]catalog.Commit, error)
 }
 
 type handler struct {
@@ -38,6 +42,7 @@ func Handler(c Catalog) http.Handler {
 	mux.HandleFunc("GET /readyz", h.ready)
 	mux.HandleFunc("GET /v1/products", h.listProducts)
 	mux.HandleFunc("POST /v1/products", h.createProduct)
+	mux.HandleFunc("GET /v1/products/{product}/branches/{branch}/commits", h.branchHistory)
 	mux.Handle("GET /", ui.Handler())
 
 	// Stops other websites from posting to a locally running server.
@@ -88,6 +93,19 @@ func (h handler) createProduct(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, product)
+}
+
+func (h handler) branchHistory(w http.ResponseWriter, r *http.Request) {
+	commits, err := h.catalog.BranchHistory(r.Context(), r.PathValue("product"), r.PathValue("branch"), historyLimit)
+	if errors.Is(err, catalog.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "no product or branch with that name")
+		return
+	}
+	if err != nil {
+		internalError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"commits": commits})
 }
 
 // internalError logs the cause and keeps it out of the response.

@@ -30,6 +30,10 @@ func (f *fakeCatalog) CreateProduct(_ context.Context, name string) (catalog.Pro
 	return catalog.Product{Name: name}, nil
 }
 
+func (f *fakeCatalog) BranchHistory(context.Context, string, string, int) ([]catalog.Commit, error) {
+	return []catalog.Commit{}, f.err
+}
+
 func TestRoutes(t *testing.T) {
 	down := errors.New("dial tcp 10.0.0.5: refused")
 	tests := []struct {
@@ -49,6 +53,9 @@ func TestRoutes(t *testing.T) {
 		{"create with a bad name", "POST", "/v1/products", `{"name":"<b>Ship"}`, nil, 400},
 		{"create with a long name", "POST", "/v1/products", `{"name":"` + strings.Repeat("a", 64) + `"}`, nil, 400},
 		{"create with broken JSON", "POST", "/v1/products", `{"name":`, nil, 400},
+		{"history", "GET", "/v1/products/shipments/branches/main/commits", "", nil, 200},
+		{"history of an unknown branch", "GET", "/v1/products/shipments/branches/nope/commits", "", catalog.ErrNotFound, 404},
+		{"history without a database", "GET", "/v1/products/shipments/branches/main/commits", "", down, 500},
 		{"console", "GET", "/", "", nil, 200},
 		{"console icon", "GET", "/icon.svg", "", nil, 200},
 		{"unknown path", "GET", "/nope", "", nil, 404},

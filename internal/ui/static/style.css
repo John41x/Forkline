@@ -43,4 +43,11 @@ button:disabled { opacity: .6; cursor: default; }
 table { margin-top: .5rem; width: 100%; border-collapse: collapse; }
 th, td { padding: .3rem .75rem .3rem 0; text-align: left; }
 th { font-weight: 500; color: var(--muted); }
+td { vertical-align: top; }
+.toggle { padding: 0 .5rem; background: transparent; color: var(--accent); }
+.toggle[aria-expanded="true"] { background: var(--accent); color: var(--page); }
+.branch-name, .commit-message { overflow-wrap: anywhere; }
+.commit-message { white-space: pre-wrap; }
+.history { margin: 0 0 .75rem; padding-left: .75rem; border-left: 2px solid var(--line); }
+.product .history .error { color: var(--bad); }
 #products { margin-top: 1rem; }

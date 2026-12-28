@@ -14,7 +14,12 @@ import (
 // ErrExists reports that a name is already taken.
 var ErrExists = errors.New("already exists")
 
-const uniqueViolation = "23505"
+// SQLSTATE codes that callers need to tell apart.
+const (
+	uniqueViolation     = "23505"
+	foreignKeyViolation = "23503"
+	checkViolation      = "23514"
+)
 
 // Product is a dataset with its own commit history.
 type Product struct {
@@ -58,8 +63,7 @@ func (c *Catalog) CreateProduct(ctx context.Context, name string) (Product, erro
 		`INSERT INTO products (name) VALUES ($1) RETURNING id, created_at`, name,
 	).Scan(&p.ID, &p.CreatedAt)
 
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == uniqueViolation {
+	if hasCode(err, uniqueViolation) {
 		return Product{}, fmt.Errorf("product %q: %w", name, ErrExists)
 	}
 	if err != nil {
@@ -101,4 +105,16 @@ func (c *Catalog) ListProducts(ctx context.Context) ([]Product, error) {
 		return nil, fmt.Errorf("read products: %w", err)
 	}
 	return products, nil
+}
+
+// asPgError returns the error Postgres reported, or nil if err is something else.
+func asPgError(err error) *pgconn.PgError {
+	var pgErr *pgconn.PgError
+	errors.As(err, &pgErr)
+	return pgErr
+}
+
+func hasCode(err error, code string) bool {
+	pgErr := asPgError(err)
+	return pgErr != nil && pgErr.Code == code
 }
