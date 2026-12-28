@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -168,16 +169,7 @@ func TestMovingBranches(t *testing.T) {
 				_, err := c.CommitToBranch(t.Context(), p, "dev", root, "late", nil)
 				result <- err
 			}()
-			for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-				var waiting bool
-				err := tx.QueryRow(t.Context(), `
-					SELECT EXISTS (SELECT FROM pg_stat_activity WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid)))`,
-				).Scan(&waiting)
-				if err != nil || waiting {
-					return err
-				}
-			}
-			return errors.New("the second writer never waited")
+			return waitForBlocked(t.Context(), tx, 1)
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -273,4 +265,23 @@ func TestMovingBranches(t *testing.T) {
 		}
 		requireCommits(t, p, 2) // Neither forking nor a rejected branch adds a commit.
 	})
+}
+
+// waitForBlocked returns once n sessions are waiting for a lock.
+func waitForBlocked(ctx context.Context, tx pgx.Tx, n int) error {
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		// Postgres shows a transaction the same list of sessions every time, which would
+		// hide a writer that connected after the first look.
+		if _, err := tx.Exec(ctx, `SELECT pg_stat_clear_snapshot()`); err != nil {
+			return err
+		}
+		var blocked int
+		err := tx.QueryRow(ctx, `
+			SELECT count(*) FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) > 0`,
+		).Scan(&blocked)
+		if err != nil || blocked >= n {
+			return err
+		}
+	}
+	return fmt.Errorf("fewer than %d sessions ever waited", n)
 }
