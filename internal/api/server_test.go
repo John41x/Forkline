@@ -4,29 +4,9 @@ import (
 	"context"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 )
-
-func TestHealthz(t *testing.T) {
-	tests := []struct {
-		method string
-		want   int
-	}{
-		{http.MethodGet, http.StatusNoContent},
-		{http.MethodPost, http.StatusMethodNotAllowed},
-	}
-	for _, tt := range tests {
-		t.Run(tt.method, func(t *testing.T) {
-			rec := httptest.NewRecorder()
-			Handler().ServeHTTP(rec, httptest.NewRequest(tt.method, "/healthz", nil))
-			if rec.Code != tt.want {
-				t.Fatalf("status = %d, want %d", rec.Code, tt.want)
-			}
-		})
-	}
-}
 
 // A request already running when shutdown begins must still get its response.
 func TestServeDrainsInFlightRequests(t *testing.T) {

@@ -6,4 +6,5 @@ Early work in progress. You need Go and a running Docker daemon.
 
 - `make check` runs formatting, vet and race-enabled tests. The catalog tests
   start a disposable PostgreSQL container.
-- `make run` starts PostgreSQL, applies migrations and serves on `127.0.0.1:8080`.
+- `make run` starts PostgreSQL, applies migrations and serves the API and web
+  console on http://127.0.0.1:8080.

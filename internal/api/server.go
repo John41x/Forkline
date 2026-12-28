@@ -12,15 +12,6 @@ import (
 
 const shutdownTimeout = 10 * time.Second
 
-// Handler returns the control plane's routes.
-func Handler() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
-	})
-	return mux
-}
-
 // Serve handles requests on ln until ctx is cancelled, then waits for
 // in-flight requests to finish, up to shutdownTimeout.
 func Serve(ctx context.Context, ln net.Listener, h http.Handler) error {

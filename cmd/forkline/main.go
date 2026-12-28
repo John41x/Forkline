@@ -38,10 +38,16 @@ func run(ctx context.Context, addr, databaseURL string) error {
 		return fmt.Errorf("migrate catalog: %w", err)
 	}
 
+	cat, err := catalog.Open(ctx, databaseURL)
+	if err != nil {
+		return fmt.Errorf("open catalog: %w", err)
+	}
+	defer cat.Close()
+
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", addr, err)
 	}
 	slog.Info("listening", "addr", ln.Addr().String())
-	return api.Serve(ctx, ln, api.Handler())
+	return api.Serve(ctx, ln, api.Handler(cat))
 }

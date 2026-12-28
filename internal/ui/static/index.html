@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Forkline</title>
+  <link rel="icon" href="icon.svg">
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header>
+    <h1>Forkline</h1>
+    <p id="status" role="status">Connecting</p>
+  </header>
+  <main>
+    <h2>Products</h2>
+    <form id="create">
+      <label for="name">New product</label>
+      <div class="field">
+        <input id="name" name="name" autocomplete="off" spellcheck="false" placeholder="shipments" required>
+        <button>Create</button>
+      </div>
+      <p id="message" role="alert"></p>
+    </form>
+    <div id="products"></div>
+  </main>
+</body>
+</html>
