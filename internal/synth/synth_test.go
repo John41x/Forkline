@@ -1,0 +1,251 @@
+package synth
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json/v2"
+	"math"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/John41x/Forkline/internal/contract"
+)
+
+func generator(t testing.TB, cfg Config) *Generator {
+	t.Helper()
+	g, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return g
+}
+
+func generate(t *testing.T, cfg Config, n int) []Record {
+	t.Helper()
+	g := generator(t, cfg)
+	records := make([]Record, n)
+	for i := range records {
+		records[i] = g.Next()
+	}
+	return records
+}
+
+func TestValidatorReportsExactlyTheFault(t *testing.T) {
+	validator, err := Contract().Validator()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[contract.Violation]bool{}
+	below, above := map[string]bool{}, map[string]bool{}
+	for _, seed := range []uint64{0, 1, 42, math.MaxUint64} {
+		for i, record := range generate(t, Config{Seed: seed, FaultRate: 0.5}, 5000) {
+			_, got := validator.Validate(record.JSON)
+			var want []contract.Violation
+			if record.Fault != nil {
+				want = []contract.Violation{*record.Fault}
+				seen[*record.Fault] = true
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("seed %d record %d %s: got %v, want %v", seed, i, record.JSON, got, want)
+			}
+			if record.Fault != nil && record.Fault.Rule == contract.OutOfRange {
+				var values map[string]any
+				if err := json.Unmarshal(record.JSON, &values); err != nil {
+					t.Fatal(err)
+				}
+				name := record.Fault.Column
+				c := Contract().Columns[slices.IndexFunc(Contract().Columns, func(c contract.Column) bool { return c.Name == name })]
+				if value := values[name].(float64); value < *c.Min {
+					below[name] = true
+				} else {
+					above[name] = true
+				}
+			}
+		}
+	}
+
+	want := map[contract.Violation]bool{{Rule: contract.Malformed}: true, {Column: "note", Rule: contract.Unexpected}: true}
+	for _, c := range Contract().Columns {
+		want[contract.Violation{Column: c.Name, Rule: contract.WrongType}] = true
+		if !c.Nullable {
+			want[contract.Violation{Column: c.Name, Rule: contract.Missing}] = true
+			want[contract.Violation{Column: c.Name, Rule: contract.Null}] = true
+		}
+		if c.Allowed != nil {
+			want[contract.Violation{Column: c.Name, Rule: contract.NotAllowed}] = true
+		}
+		if c.Min != nil || c.Max != nil {
+			want[contract.Violation{Column: c.Name, Rule: contract.OutOfRange}] = true
+		}
+		if c.Min != nil && !below[c.Name] {
+			t.Errorf("%s was never below its minimum", c.Name)
+		}
+		if c.Max != nil && !above[c.Name] {
+			t.Errorf("%s was never above its maximum", c.Name)
+		}
+	}
+	for violation := range want {
+		if !seen[violation] {
+			t.Errorf("never produced %v", violation)
+		}
+	}
+	for violation := range seen {
+		if !want[violation] {
+			t.Errorf("unforeseen %v", violation)
+		}
+	}
+}
+
+func TestDeterminism(t *testing.T) {
+	cfg := Config{Seed: 7, FaultRate: 0.3}
+	first, second := generate(t, cfg, 2000), generate(t, cfg, 2000)
+	cfg.Seed = 8
+	other := generate(t, cfg, 2000)
+	same := 0
+	for i := range first {
+		a, b := first[i], second[i]
+		if !bytes.Equal(a.JSON, b.JSON) || (a.Fault == nil) != (b.Fault == nil) || a.Fault != nil && *a.Fault != *b.Fault {
+			t.Fatalf("record %d differs between runs: %s and %s", i, a.JSON, b.JSON)
+		}
+		if bytes.Equal(a.JSON, other[i].JSON) {
+			same++
+		}
+	}
+	// Two seeds may break a record down to the same short prefix.
+	if same > len(first)/100 {
+		t.Errorf("seeds 7 and 8 share %d records", same)
+	}
+}
+
+// Two runs in one process cannot show that another machine or Go version gives
+// the same records. A deliberate change to the generator changes this hash.
+func TestOutputIsPinned(t *testing.T) {
+	h := sha256.New()
+	for _, record := range generate(t, Config{Seed: 7, FaultRate: 0.3}, 2000) {
+		h.Write(append(record.JSON, '\n'))
+	}
+	const want = "ae13e734d54d9090523033221ad5eeb7fc715b70a5ada4f51f0c9198dec21cf2"
+	if got := hex.EncodeToString(h.Sum(nil)); got != want {
+		t.Fatalf("hash = %s, want %s", got, want)
+	}
+}
+
+func TestFaultsDoNotShiftValidRecords(t *testing.T) {
+	clean := generate(t, Config{Seed: 3}, 5000)
+	for _, cfg := range []Config{
+		{Seed: 3, FaultRate: 0.3},
+		{Seed: 3, FaultRate: 0.3, Faults: []contract.Rule{contract.Malformed, contract.OutOfRange}},
+	} {
+		for i, record := range generate(t, cfg, len(clean)) {
+			if record.Fault == nil && !bytes.Equal(record.JSON, clean[i].JSON) {
+				t.Fatalf("record %d moved: %s, was %s", i, record.JSON, clean[i].JSON)
+			}
+		}
+	}
+}
+
+func TestFaultShare(t *testing.T) {
+	const n = 20000
+	for _, rate := range []float64{0, 0.05, 0.3, 0.9, 1} {
+		faulty := 0
+		for _, record := range generate(t, Config{Seed: 11, FaultRate: rate}, n) {
+			if record.Fault != nil {
+				faulty++
+			}
+		}
+		// Five standard deviations of a binomial share, which is nothing at rates 0 and 1.
+		tolerance := 5 * math.Sqrt(rate*(1-rate)/n)
+		if share := float64(faulty) / n; math.Abs(share-rate) > tolerance {
+			t.Errorf("rate %g: share %g is more than %g away", rate, share, tolerance)
+		}
+	}
+}
+
+func TestRestrictedFaults(t *testing.T) {
+	faults := []contract.Rule{contract.Null, contract.NotAllowed}
+	g := generator(t, Config{Seed: 5, FaultRate: 1, Faults: faults})
+	// The generator must have its own copy.
+	faults[0], faults[1] = contract.Malformed, contract.Malformed
+	counts := map[contract.Rule]int{}
+	const n = 4000
+	for range n {
+		counts[g.Next().Fault.Rule]++
+	}
+	// Five standard deviations of an even split.
+	limit := 5 * math.Sqrt(n/4)
+	if len(counts) != 2 || math.Abs(float64(counts[contract.Null])-n/2) > limit ||
+		math.Abs(float64(counts[contract.NotAllowed])-n/2) > limit {
+		t.Errorf("counts %v, want null and not_allowed about equally", counts)
+	}
+}
+
+func TestShipmentsMakeSense(t *testing.T) {
+	ids := map[string]bool{}
+	for i, record := range generate(t, Config{Seed: 9}, 5000) {
+		var s struct {
+			ID          string     `json:"shipment_id"`
+			Status      string     `json:"status"`
+			Origin      string     `json:"origin"`
+			Destination string     `json:"destination"`
+			Shipped     time.Time  `json:"shipped_at"`
+			Delivered   *time.Time `json:"delivered_at"`
+		}
+		if err := json.Unmarshal(record.JSON, &s); err != nil {
+			t.Fatal(err)
+		}
+		switch {
+		case ids[s.ID]:
+			t.Fatalf("record %d repeats id %s", i, s.ID)
+		case s.Origin == s.Destination:
+			t.Fatalf("record %d goes nowhere: %s", i, record.JSON)
+		case (s.Status == "delivered") != (s.Delivered != nil):
+			t.Fatalf("record %d: status and delivered_at disagree: %s", i, record.JSON)
+		case s.Delivered != nil && !s.Delivered.After(s.Shipped):
+			t.Fatalf("record %d arrives before it leaves: %s", i, record.JSON)
+		case s.Shipped.Year() < 2026:
+			t.Fatalf("record %d is before the base date: %s", i, record.JSON)
+		}
+		ids[s.ID] = true
+	}
+}
+
+func TestBadConfig(t *testing.T) {
+	for name, cfg := range map[string]Config{
+		"negative rate":  {FaultRate: -0.1},
+		"rate above one": {FaultRate: 1.1},
+		"NaN rate":       {FaultRate: math.NaN()},
+		"infinite rate":  {FaultRate: math.Inf(1)},
+		"unknown rule":   {Faults: []contract.Rule{"typo"}},
+		"empty rule":     {Faults: []contract.Rule{""}},
+		"duplicate rule": {Faults: []contract.Rule{contract.Null, contract.Missing, contract.Null}},
+	} {
+		if _, err := New(cfg); err == nil {
+			t.Errorf("%s was accepted", name)
+		}
+	}
+}
+
+func TestRecordsAreNotOverwritten(t *testing.T) {
+	g := generator(t, Config{Seed: 2, FaultRate: 0.5})
+	var kept, copies [][]byte
+	for range 500 {
+		record := g.Next()
+		kept = append(kept, record.JSON)
+		copies = append(copies, bytes.Clone(record.JSON))
+	}
+	for i := range kept {
+		if !bytes.Equal(kept[i], copies[i]) {
+			t.Fatalf("record %d changed to %s", i, kept[i])
+		}
+	}
+}
+
+func BenchmarkNext(b *testing.B) {
+	g := generator(b, Config{Seed: 1, FaultRate: 0.05})
+	b.ReportAllocs()
+	for b.Loop() {
+		g.Next()
+	}
+}
