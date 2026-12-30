@@ -271,7 +271,9 @@ function newContractForm(product) {
         text.value = pretty(version.contract);
         state.edited = false;
       }
-      say(`Saved as contract ${version.id}.`, "ok");
+      const switched = version.running_loads === 0 ? ""
+        : ` Running loads that use it from their next batch: ${version.running_loads}.`;
+      say(`Saved as contract ${version.id}.${switched}`, "ok");
       await refresh();
     } catch (err) {
       say(err.message, "error");
@@ -383,6 +385,24 @@ const RULES = {
 // Unknown columns past a limit are counted together, under no name.
 const columnName = ({ column, rule }) => column || (rule === "unexpected" ? "other columns" : "whole record");
 
+const violationText = (violation) => `${columnName(violation)}: ${RULES[violation.rule] ?? violation.rule}`;
+
+// The contracts a load used, with where each began and the first bad batch under it.
+function contractsCell(load) {
+  const cell = el("td", undefined, "contracts");
+  if (load.contracts.length === 0) cell.append(String(load.contract_id));
+  for (const [i, use] of load.contracts.entries()) {
+    const from = i === 0 ? "" : ` from record ${(use.first_record + 1).toLocaleString()}`;
+    cell.append(el("div", `${use.contract_id}${from}`));
+    if (!use.breach) continue;
+    const { first_record, read, quarantined } = use.breach;
+    const percent = (100 * quarantined / read).toLocaleString(undefined, { maximumFractionDigits: 1 });
+    cell.append(el("div", `Breach at record ${(first_record + 1).toLocaleString()}: ` +
+      `${percent}% of the batch quarantined, mostly ${violationText(use.breach)}`, "error"));
+  }
+  return cell;
+}
+
 function quarantineView({ data, error }) {
   const view = el("div", undefined, "detail");
   if (error) view.append(el("p", `Could not load the records: ${error}`, "error"));
@@ -402,7 +422,7 @@ function quarantineView({ data, error }) {
   records.className = "records";
   for (const record of data.records) {
     const problems = el("td");
-    problems.append(...record.violations.map((v) => el("div", `${columnName(v)}: ${RULES[v.rule] ?? v.rule}`)));
+    problems.append(...record.violations.map((v) => el("div", violationText(v))));
     records.tBodies[0].insertRow().append(
       el("td", (record.position + 1).toLocaleString()),
       problems,
@@ -459,7 +479,7 @@ function renderLoads() {
   const focusVisible = document.activeElement?.matches(":focus-visible");
 
   $("loads").hidden = loads.length === 0;
-  const list = table(["Load", "Product / branch", "State", "Read", "Valid", "Quarantined", "New rows", "Commit", "Time"]);
+  const list = table(["Load", "Product / branch", "State", "Read", "Valid", "Quarantined", "New rows", "Commit", "Time", "Contract"]);
   for (const load of loads) {
     const status = el("td", load.state, load.state === "failed" ? "state error" : "state");
     if (load.error) status.append(el("p", load.error, "error"));
@@ -473,11 +493,12 @@ function renderLoads() {
       el("td", newRows(load)),
       el("td", String(load.commit_id ?? (load.state === "running" ? "pending" : "none"))),
       el("td", timeTaken(load)),
+      contractsCell(load),
     );
     const detail = quarantines.get(load.id);
     if (detail?.open) {
       const cell = list.tBodies[0].insertRow().insertCell();
-      cell.colSpan = 9;
+      cell.colSpan = 10;
       cell.className = "detail-cell";
       cell.append(quarantineView(detail));
     }

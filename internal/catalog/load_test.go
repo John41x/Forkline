@@ -44,10 +44,14 @@ func TestLoads(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		contracts := []ContractUse{}
+		if read := valid + quarantined; read > 0 {
+			contracts = []ContractUse{{ContractID: version.ID, Counts: Counts{Read: read, Valid: valid, Quarantined: quarantined}}}
+		}
 		return Load{
 			ID: id, Product: "parcels", ProductID: p.ID, Branch: "dev", ContractID: version.ID, Message: "nightly",
 			State: state, Counts: Counts{Read: valid + quarantined, Valid: valid, Quarantined: quarantined},
-			Reasons: []Reason{}, StartedAt: time.Now().UTC().Truncate(time.Microsecond),
+			Reasons: []Reason{}, Contracts: contracts, StartedAt: time.Now().UTC().Truncate(time.Microsecond),
 		}
 	}
 	file := func(n int, rows int64) NewObject {
@@ -74,6 +78,7 @@ func TestLoads(t *testing.T) {
 	}
 	unbalanced := newLoad(Failed, 5, 3)
 	unbalanced.Read++
+	unbalanced.Contracts[0].Read++
 	if _, err := c.FinishLoad(t.Context(), unbalanced, LoadFiles{}); !hasCode(err, checkViolation) {
 		t.Fatalf("read more than valid and quarantined together: err = %v, want a check violation", err)
 	}
@@ -161,6 +166,13 @@ func TestLoads(t *testing.T) {
 		t.Fatalf("unknown load: err = %v, want ErrNotFound", err)
 	}
 
+	// The database's clock can be behind the server's, but no load ends before it starts.
+	ahead := newLoad(Failed, 1, 0)
+	ahead.StartedAt = ahead.StartedAt.Add(time.Hour)
+	if got, err := c.FinishLoad(t.Context(), ahead, LoadFiles{}); err != nil || got.FinishedAt.Before(ahead.StartedAt) {
+		t.Fatalf("started at %v, stored as %+v, err = %v", ahead.StartedAt, got, err)
+	}
+
 	// The schema refuses a commit from another product.
 	other, err := c.CreateProduct(t.Context(), "orders")
 	if err != nil {
@@ -169,5 +181,175 @@ func TestLoads(t *testing.T) {
 	_, err = c.pool.Exec(t.Context(), `UPDATE loads SET product_id = $1 WHERE id = $2`, other.ID, good.ID)
 	if !hasCode(err, foreignKeyViolation) {
 		t.Fatalf("load with another product's commit: err = %v", err)
+	}
+}
+
+func TestLoadContracts(t *testing.T) {
+	t.Parallel()
+	url := startPostgres(t)
+	if err := Migrate(t.Context(), url); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Open(t.Context(), url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.Close)
+	p, err := c.CreateProduct(t.Context(), "parcels")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := c.CreateEmptyBranch(t.Context(), "parcels", "dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var versions []int64
+	for _, body := range []string{`{"columns":[{"name":"a","type":"bool"}]}`, `{"columns":[{"name":"b","type":"bool"}]}`} {
+		ct, err := contract.Parse([]byte(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, err := c.PutContract(t.Context(), "parcels", ct)
+		if err != nil {
+			t.Fatal(err)
+		}
+		versions = append(versions, v.ID)
+	}
+	newLoad := func(state LoadState, counts Counts, uses []ContractUse) Load {
+		t.Helper()
+		id, err := c.NextLoadID(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return Load{
+			ID: id, Product: "parcels", ProductID: p.ID, Branch: "dev", ContractID: versions[0], State: state,
+			Counts: counts, Reasons: []Reason{}, Contracts: uses, StartedAt: time.Now().UTC().Truncate(time.Microsecond),
+		}
+	}
+	head := func() int64 {
+		t.Helper()
+		b, err := c.GetBranch(t.Context(), p.ID, "dev")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b.HeadCommitID
+	}
+	files := LoadFiles{
+		Valid:       []NewObject{{Hash: fmt.Sprintf("%064x", 1), SizeBytes: 100, RowCount: 7}},
+		Quarantined: []NewObject{{Hash: fmt.Sprintf("%064x", 2), SizeBytes: 100, RowCount: 5}},
+	}
+	counts := Counts{Read: 12, Valid: 7, Quarantined: 5}
+	// Not in contract order, so that only first_batch can give the order back.
+	uses := func() []ContractUse {
+		return []ContractUse{
+			{ContractID: versions[1], Counts: Counts{Read: 8, Valid: 7, Quarantined: 1}},
+			{
+				ContractID: versions[0], FirstBatch: 2, FirstRecord: 8, Counts: Counts{Read: 4, Quarantined: 4},
+				Breach: &Breach{Batch: 3, FirstRecord: 10, Read: 2, Quarantined: 2,
+					Violation: contract.Violation{Column: "x\x00y", Rule: contract.Unexpected}},
+			},
+		}
+	}
+
+	for _, state := range []LoadState{Succeeded, Failed, Cancelled} {
+		for name, change := range map[string]func(*Counts){
+			"read":        func(c *Counts) { c.Read-- },
+			"valid":       func(c *Counts) { c.Valid-- },
+			"quarantined": func(c *Counts) { c.Quarantined-- },
+		} {
+			short := uses()
+			change(&short[0].Counts)
+			if _, err := c.FinishLoad(t.Context(), newLoad(state, counts, short), files); err == nil {
+				t.Fatalf("%s: stored a load whose contracts have a %s record missing", state, name)
+			}
+		}
+		if _, err := c.FinishLoad(t.Context(), newLoad(state, counts, nil), files); err == nil {
+			t.Fatalf("%s: stored a load with records but no contract", state)
+		}
+	}
+	if got := head(); got != root.HeadCommitID {
+		t.Fatalf("a refused load moved the branch to %d", got)
+	}
+
+	given := uses()
+	load := newLoad(Succeeded, counts, given)
+	stored, err := c.FinishLoad(t.Context(), load, files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if given[1].Breach.Column != "x\x00y" {
+		t.Fatal("FinishLoad changed what it was given")
+	}
+	want := uses()
+	want[1].Breach.Column = "x\uFFFDy"
+	got, _, err := c.GetLoad(t.Context(), load.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got.Contracts, want) || !reflect.DeepEqual(stored.Contracts, want) {
+		t.Fatalf("read back %+v, stored %+v, want %+v", got.Contracts, stored.Contracts, want)
+	}
+
+	empty, err := c.FinishLoad(t.Context(), newLoad(Failed, Counts{}, nil), LoadFiles{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	loads, err := c.ListLoads(t.Context(), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loads) != 2 || loads[0].ID != empty.ID || loads[0].Contracts == nil || len(loads[0].Contracts) != 0 ||
+		empty.Contracts == nil || !reflect.DeepEqual(loads[1].Contracts, want) {
+		t.Fatalf("listed %+v", loads)
+	}
+}
+
+// Loads stored before contracts were recorded per batch each used one.
+func TestMigrationFillsLoadContracts(t *testing.T) {
+	t.Parallel()
+	url := startPostgres(t)
+	db := openDB(t, url)
+	provider, err := newProvider(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provider.UpTo(t.Context(), 3); err != nil {
+		t.Fatal(err)
+	}
+	var id int64
+	err = db.QueryRowContext(t.Context(), `
+		WITH p AS (INSERT INTO products (name) VALUES ('parcels') RETURNING id),
+		ct AS (INSERT INTO contracts (product_id, body) SELECT id, '{}' FROM p RETURNING id, product_id)
+		SELECT id FROM ct`).Scan(&id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.ExecContext(t.Context(), `
+		INSERT INTO loads (id, product_id, branch, contract_id, message, state, read, valid, quarantined,
+			added, reasons, error, started_at)
+		SELECT l.id, ct.product_id, 'dev', ct.id, '', 'failed', l.read, l.valid, l.quarantined, 0, '[]', '', now()
+		FROM contracts ct, (VALUES (1, 5, 3, 2), (2, 0, 0, 0)) AS l (id, read, valid, quarantined)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provider.Up(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Open(t.Context(), url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.Close)
+	for load, want := range map[int64][]ContractUse{
+		1: {{ContractID: id, Counts: Counts{Read: 5, Valid: 3, Quarantined: 2}}},
+		2: {},
+	} {
+		got, _, err := c.GetLoad(t.Context(), load)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got.Contracts, want) {
+			t.Errorf("load %d has contracts %+v, want %+v", load, got.Contracts, want)
+		}
 	}
 }

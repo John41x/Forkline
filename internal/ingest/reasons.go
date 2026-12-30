@@ -75,8 +75,11 @@ func (c reasonCounts) sorted() []catalog.Reason {
 	for v, records := range c {
 		reasons = append(reasons, catalog.Reason{Violation: v, Records: records})
 	}
-	slices.SortFunc(reasons, func(a, b catalog.Reason) int {
-		return cmp.Or(cmp.Compare(b.Records, a.Records), cmp.Compare(a.Column, b.Column), cmp.Compare(a.Rule, b.Rule))
-	})
+	slices.SortFunc(reasons, compareReasons)
 	return reasons
+}
+
+// compareReasons puts the reason with most records first, then goes by column and rule.
+func compareReasons(a, b catalog.Reason) int {
+	return cmp.Or(cmp.Compare(b.Records, a.Records), cmp.Compare(a.Column, b.Column), cmp.Compare(a.Rule, b.Rule))
 }

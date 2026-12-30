@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"maps"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/John41x/Forkline/internal/catalog"
+	"github.com/John41x/Forkline/internal/contract"
 	"github.com/John41x/Forkline/internal/synth"
 )
 
@@ -26,6 +28,8 @@ type fakeCatalog struct {
 	list   func(read func())
 	idErr  error
 	getErr error
+	// reserving, if set, is called by NextLoadID, after the contract has been read.
+	reserving func()
 
 	mu       sync.Mutex
 	lastID   int64
@@ -42,6 +46,8 @@ func (f *fakeCatalog) CurrentContract(_ context.Context, product string) (catalo
 	switch product {
 	case "parcels":
 		return catalog.ContractVersion{ID: 3, ProductID: 7, Contract: synth.Contract()}, nil
+	case "crates":
+		return catalog.ContractVersion{ID: 2, ProductID: 8, Contract: synth.Contract()}, nil
 	case "bare":
 		return catalog.ContractVersion{}, catalog.ErrNoContract
 	}
@@ -56,6 +62,9 @@ func (f *fakeCatalog) GetBranch(_ context.Context, _ int64, name string) (catalo
 }
 
 func (f *fakeCatalog) NextLoadID(context.Context) (int64, error) {
+	if f.reserving != nil {
+		f.reserving()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.lastID++
@@ -66,6 +75,10 @@ func (f *fakeCatalog) FinishLoad(ctx context.Context, load catalog.Load, files c
 	// A load must be stored even while stopping, but not wait for ever.
 	if _, limited := ctx.Deadline(); !limited || ctx.Err() != nil {
 		return catalog.Load{}, errors.New("unusable context")
+	}
+	// The real catalog refuses a load whose contracts do not account for its records.
+	if load.Contracts == nil || used(load.Contracts) != load.Counts {
+		return catalog.Load{}, fmt.Errorf("contracts %+v for counts %+v", load.Contracts, load.Counts)
 	}
 	f.mu.Lock()
 	f.finishes = append(f.finishes, finishCall{load, files})
@@ -129,6 +142,15 @@ func (f *fakeCatalog) calls() []finishCall {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Clone(f.finishes)
+}
+
+func used(uses []catalog.ContractUse) (counts catalog.Counts) {
+	for _, use := range uses {
+		counts.Read += use.Read
+		counts.Valid += use.Valid
+		counts.Quarantined += use.Quarantined
+	}
+	return counts
 }
 
 // gatedSource gives its records, then waits for the gate before ending with err.
@@ -213,6 +235,9 @@ func wait(t *testing.T, l *Loader, id int64) catalog.Load {
 	if load.Read != load.Valid+load.Quarantined || load.Reasons == nil {
 		t.Errorf("counts %+v, reasons %v", load.Counts, load.Reasons)
 	}
+	if load.Contracts == nil || used(load.Contracts) != load.Counts {
+		t.Errorf("contracts %+v for counts %+v", load.Contracts, load.Counts)
+	}
 	return load
 }
 
@@ -236,7 +261,7 @@ func TestLoaderSucceeds(t *testing.T) {
 	all, valid := generate(t, 1, 0.2, 100)
 	gate := make(chan struct{})
 	load := start(t, l, &gatedSource{records: all, gate: gate})
-	if load.ID != 1 || load.State != catalog.Running || load.FinishedAt != nil || load.CommitID != nil || load.Reasons == nil ||
+	if load.ID != 1 || load.State != catalog.Running || load.FinishedAt != nil || load.CommitID != nil || load.Reasons == nil || load.Contracts == nil ||
 		load.Product != "parcels" || load.ProductID != 7 || load.ContractID != 3 || load.Branch != "main" || load.Message != "nightly" {
 		t.Errorf("started as %+v", load)
 	}
@@ -329,6 +354,9 @@ func TestLoaderCloseDuringLoad(t *testing.T) {
 	calls := c.calls()
 	if len(calls) != 1 || calls[0].load.State != catalog.Cancelled || calls[0].files.Valid != nil || calls[0].files.Quarantined != nil {
 		t.Errorf("stored with %+v", calls)
+	}
+	if uses := calls[0].load.Contracts; len(uses) != 1 || uses[0].ContractID != 3 || uses[0].Read != 90 {
+		t.Errorf("a cancelled load stored contracts %+v", uses)
 	}
 	checkNoTemp(t, dir)
 	if _, err := l.Start(context.Background(), "parcels", "main", "m", &gatedSource{}); !errors.Is(err, ErrClosed) {
@@ -562,4 +590,136 @@ func TestLoaderListWhileFinishing(t *testing.T) {
 			t.Errorf("%s: listed %+v", test.name, loads)
 		}
 	}
+}
+
+// narrower is a version of the sample contract under which every sample record is unexpected
+// in one column.
+func narrower(id, productID int64) catalog.ContractVersion {
+	ct := synth.Contract()
+	ct.Columns = slices.DeleteFunc(ct.Columns, func(c contract.Column) bool { return c.Name == "hazardous" })
+	return catalog.ContractVersion{ID: id, ProductID: productID, Contract: ct}
+}
+
+func swap(t *testing.T, l *Loader, v catalog.ContractVersion, want int) {
+	t.Helper()
+	if got, err := l.SwapContract(v); err != nil || got != want {
+		t.Errorf("swap to contract %d of product %d changed %d loads (%v), want %d", v.ID, v.ProductID, got, err, want)
+	}
+}
+
+// heldAt gives the records, but waits for the gate before the record at i. By then every
+// batch before it has been cut.
+func heldAt(t *testing.T, records [][]byte, i int, gate <-chan struct{}) *sliceSource {
+	return &sliceSource{records: records, before: func(next int) error {
+		if next == i {
+			select {
+			case <-gate:
+			case <-time.After(10 * time.Second):
+				t.Error("the gate was never opened")
+			}
+		}
+		return nil
+	}}
+}
+
+func TestLoaderSwapsContract(t *testing.T) {
+	log := captureLog(t)
+	c := &fakeCatalog{}
+	l, _ := newLoader(t, c)
+	all, _ := generate(t, 1, 0, 50)
+	gate := make(chan struct{})
+	parcels := start(t, l, heldAt(t, all, 20, gate))
+	crates, err := l.Start(context.Background(), "crates", "main", "nightly", heldAt(t, all, 20, gate))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "progress", func() bool { return find(t, l, parcels.ID).Read == 20 && find(t, l, crates.ID).Read == 20 })
+	early := find(t, l, parcels.ID)
+
+	swap(t, l, narrower(5, 7), 1)
+	swap(t, l, narrower(5, 7), 0)
+	// Saved before 5, but arriving after it.
+	swap(t, l, catalog.ContractVersion{ID: 4, ProductID: 7, Contract: synth.Contract()}, 0)
+	close(gate)
+	got, other := wait(t, l, parcels.ID), wait(t, l, crates.ID)
+	l.Close()
+
+	if got.State != catalog.Succeeded || got.ContractID != 3 || len(got.Contracts) != 2 {
+		t.Fatalf("ended as %+v", got)
+	}
+	first, second := got.Contracts[0], got.Contracts[1]
+	if first.ContractID != 3 || first.Counts != (catalog.Counts{Read: 20, Valid: 20}) || first.Breach != nil {
+		t.Errorf("first use %+v", first)
+	}
+	if second.ContractID != 5 || second.FirstBatch != 2 || second.FirstRecord != 20 ||
+		second.Counts != (catalog.Counts{Read: 30, Quarantined: 30}) || second.Breach == nil || second.Breach.Column != "hazardous" {
+		t.Errorf("second use %+v", second)
+	}
+	if len(other.Contracts) != 1 || other.Contracts[0].ContractID != 2 || other.Valid != 50 {
+		t.Errorf("the other product's load used %+v", other.Contracts)
+	}
+	// A list taken earlier does not change afterwards.
+	if len(early.Contracts) != 1 || early.Contracts[0].Read != 20 {
+		t.Errorf("an earlier answer changed to %+v", early.Contracts)
+	}
+	// Three batches breached, and the load says so once.
+	if n := strings.Count(log.String(), "too many records quarantined"); n != 1 {
+		t.Errorf("%d warnings: %s", n, log)
+	}
+	for _, part := range []string{"load=1", "product=parcels", "branch=main", "contract=5", "batch=2", "rate=1", "column=hazardous", "rule=unexpected"} {
+		if !strings.Contains(log.String(), part) {
+			t.Errorf("warning lacks %s: %s", part, log)
+		}
+	}
+}
+
+// A contract saved after Start read the old one, but before the load was there to be
+// swapped, is still the one the load uses.
+func TestLoaderSwapWhileStarting(t *testing.T) {
+	t.Parallel()
+	c := &fakeCatalog{}
+	l, _ := newLoader(t, c)
+	all, _ := generate(t, 1, 0, 5)
+	for _, test := range []struct {
+		saved, want int64
+	}{
+		{5, 5},
+		{4, 5}, // older than the one remembered
+	} {
+		c.reserving = func() { swap(t, l, narrower(test.saved, 7), 0) }
+		load := start(t, l, &gatedSource{records: all})
+		done := wait(t, l, load.ID)
+		if load.ContractID != test.want || len(done.Contracts) != 1 || done.Contracts[0].ContractID != test.want || done.Quarantined != 5 {
+			t.Errorf("after saving %d: started with %d, used %+v", test.saved, load.ContractID, done.Contracts)
+		}
+	}
+}
+
+// What the catalog returns wins over an older remembered swap.
+func TestLoaderStartsWithNewerCatalogContract(t *testing.T) {
+	t.Parallel()
+	l, _ := newLoader(t, &fakeCatalog{})
+	swap(t, l, narrower(1, 7), 0)
+	if load := start(t, l, &gatedSource{}); load.ContractID != 3 {
+		t.Errorf("started with contract %d, want 3", load.ContractID)
+	}
+}
+
+func TestLoaderSwapAfterLoadEnded(t *testing.T) {
+	t.Parallel()
+	entered, release := make(chan struct{}), make(chan struct{})
+	c := &fakeCatalog{finish: func(context.Context, catalog.Load, catalog.LoadFiles) error {
+		close(entered)
+		<-release
+		return nil
+	}}
+	l, _ := newLoader(t, c)
+	all, _ := generate(t, 1, 0, 5)
+	load := start(t, l, &gatedSource{records: all})
+	<-entered
+	// Still listed as running, but with nothing left to check.
+	swap(t, l, narrower(5, 7), 0)
+	close(release)
+	wait(t, l, load.ID)
+	swap(t, l, narrower(6, 7), 0)
 }

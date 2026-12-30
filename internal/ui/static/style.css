@@ -66,6 +66,7 @@ textarea { display: block; width: 100%; resize: vertical; font: .875rem/1.4 ui-m
 .scroll th, .scroll td { white-space: nowrap; }
 .scroll .state { text-transform: capitalize; }
 .scroll .state.error, .scroll .error { color: var(--bad); }
+.scroll .contracts .error { min-width: 16rem; white-space: normal; overflow-wrap: anywhere; }
 .scroll .state p { margin: 0; min-width: 14rem; white-space: normal; text-transform: none; }
 /* As wide as what is visible, not as the table, and it stays put when the table scrolls. */
 .scroll .detail-cell { padding: 0; }

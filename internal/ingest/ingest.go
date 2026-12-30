@@ -8,9 +8,9 @@ import (
 	"fmt"
 	"io"
 	"runtime"
+	"slices"
 
 	"github.com/John41x/Forkline/internal/catalog"
-	"github.com/John41x/Forkline/internal/contract"
 	"github.com/John41x/Forkline/internal/quarantine"
 	"github.com/John41x/Forkline/internal/store"
 	"github.com/John41x/Forkline/internal/table"
@@ -39,30 +39,34 @@ type Result struct {
 	Files       []table.File     // valid rows, in batch order; a batch with none has no file
 	Quarantined []table.File     // the other records, in the same way
 	Reasons     []catalog.Reason // most records first; never nil
+	// Contracts are the ones the batches were checked against, in order; never nil on success.
+	Contracts []catalog.ContractUse
 }
 
 // Run reads src to its end. For each batch it writes the valid records to one file and
 // quarantines the others in another. Batches are cut by the source alone, so the same
-// records give the same files whatever the number of workers. progress, if not nil, gets
-// the totals after each batch, one call at a time and in batch order. On error or
-// cancellation every goroutine and temp file is gone before Run returns.
-func Run(ctx context.Context, src Source, ct contract.Contract, st *store.Store, cfg Config, progress func(catalog.Counts)) (Result, error) {
+// records give the same files whatever the number of workers.
+//
+// current gives the contract to check against, and must never return nil. The reader calls
+// it once for each batch, when the batch is complete, so a change applies from a batch on
+// and the number of workers has no say in which one.
+//
+// progress, if not nil, gets the totals and the contracts used after each batch, one call
+// at a time and in batch order. On error or cancellation every goroutine and temp file is
+// gone before Run returns.
+func Run(ctx context.Context, src Source, current func() *Contract, st *store.Store, cfg Config, progress func(catalog.Counts, []catalog.ContractUse)) (Result, error) {
 	cfg = cfg.withDefaults()
-	validator, err := ct.Validator()
-	if err != nil {
-		return Result{}, fmt.Errorf("ingest: %w", err)
-	}
-	checker := checker{validator: validator, store: st, columns: ct.TableColumns()}
+	checker := checker{store: st}
 
 	// A batch's turn gives its worker these to itself.
-	var result Result
+	result := Result{Contracts: []catalog.ContractUse{}}
 	reasons := reasonCounts{}
 
 	group, groupCtx := errgroup.WithContext(ctx)
 	// The capacity is what makes the reader wait for slow workers.
 	batches := make(chan batch, cfg.Workers)
 	group.Go(func() error {
-		return cut(groupCtx, src, cfg, batches)
+		return cut(groupCtx, src, current, cfg, batches)
 	})
 	for range cfg.Workers {
 		group.Go(func() error {
@@ -91,15 +95,16 @@ func Run(ctx context.Context, src Source, ct contract.Contract, st *store.Store,
 					result.Files = appendFile(result.Files, checked.valid)
 					result.Counts.Quarantined += checked.counts.Quarantined
 					reasons.add(checked.reasons)
+					result.Contracts = addBatch(result.Contracts, b, checked)
 					if progress != nil {
-						progress(result.Counts)
+						progress(result.Counts, slices.Clone(result.Contracts))
 					}
 					close(b.done)
 				}
 			}
 		})
 	}
-	err = group.Wait()
+	err := group.Wait()
 	// Checked even after success, as a cancelled run must never look like a finished one.
 	if ctx.Err() != nil {
 		return Result{}, fmt.Errorf("ingest: %w: %w", ctx.Err(), context.Cause(ctx))
@@ -109,6 +114,26 @@ func Run(ctx context.Context, src Source, ct contract.Contract, st *store.Store,
 	}
 	result.Reasons = reasons.sorted()
 	return result, nil
+}
+
+// addBatch counts a batch under its contract, which is the last use or a new one.
+func addBatch(uses []catalog.ContractUse, b batch, c checked) []catalog.ContractUse {
+	if len(uses) == 0 || uses[len(uses)-1].ContractID != b.contract.id {
+		uses = append(uses, catalog.ContractUse{ContractID: b.contract.id, FirstBatch: b.index, FirstRecord: b.first})
+	}
+	use := &uses[len(uses)-1]
+	use.Read += c.counts.Read
+	use.Valid += c.counts.Valid
+	use.Quarantined += c.counts.Quarantined
+	if use.Breach == nil && tooMany(c.counts) {
+		// A batch with quarantined records has at least one reason.
+		most := slices.MinFunc(c.reasons, compareReasons)
+		use.Breach = &catalog.Breach{
+			Batch: b.index, FirstRecord: b.first, Read: c.counts.Read, Quarantined: c.counts.Quarantined,
+			Violation: most.Violation,
+		}
+	}
+	return uses
 }
 
 // appendFile adds the file, unless it is the zero value of a batch that needed none.
@@ -134,26 +159,29 @@ func (c Config) withDefaults() Config {
 
 // batch is a run of records from the source.
 type batch struct {
-	first   int64 // place of its first record in the source, from 0
-	records [][]byte
-	turn    <-chan struct{} // closed once the batch before has been added to the totals
-	done    chan struct{}   // for the worker to close once this one has
+	index    int   // from 0
+	first    int64 // place of its first record in the source, from 0
+	records  [][]byte
+	contract *Contract       // what every record of it is checked against
+	turn     <-chan struct{} // closed once the batch before has been added to the totals
+	done     chan struct{}   // for the worker to close once this one has
 }
 
 // cut reads src into batches and sends them. It closes out only when it has sent
 // everything, so that workers never mistake a failure for the end.
-func cut(ctx context.Context, src Source, cfg Config, out chan<- batch) error {
+func cut(ctx context.Context, src Source, current func() *Contract, cfg Config, out chan<- batch) error {
 	start := make(chan struct{})
 	close(start)
 	next := batch{turn: start, done: make(chan struct{})}
 	size := 0
 	send := func() error {
+		next.contract = current()
 		select {
 		case out <- next:
 		case <-ctx.Done():
 			return ctx.Err()
 		}
-		next, size = batch{first: next.first + int64(len(next.records)), turn: next.done, done: make(chan struct{})}, 0
+		next, size = batch{index: next.index + 1, first: next.first + int64(len(next.records)), turn: next.done, done: make(chan struct{})}, 0
 		return nil
 	}
 	for {
@@ -190,11 +218,9 @@ func cut(ctx context.Context, src Source, cfg Config, out chan<- batch) error {
 	return nil
 }
 
-// checker holds what every batch is checked with.
+// checker holds what every batch is checked with, whatever its contract.
 type checker struct {
-	validator *contract.Validator
-	store     *store.Store
-	columns   []table.Column
+	store *store.Store
 }
 
 // checked is what became of one batch. A file with no rows was not made.
@@ -218,7 +244,7 @@ func (c checker) check(ctx context.Context, b batch) (checked, error) {
 			return checked{}, err
 		}
 		out.counts.Read++
-		row, violations := c.validator.Validate(record)
+		row, violations := b.contract.validator.Validate(record)
 		if violations != nil {
 			if bad == nil {
 				var err error
@@ -238,7 +264,7 @@ func (c checker) check(ctx context.Context, b batch) (checked, error) {
 		}
 		if valid == nil {
 			var err error
-			if valid, err = table.Create(c.store, c.columns); err != nil {
+			if valid, err = table.Create(c.store, b.contract.columns); err != nil {
 				return checked{}, err
 			}
 			defer valid.Abort()

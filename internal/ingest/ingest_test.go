@@ -289,7 +289,7 @@ func TestRunKeepsEveryRecord(t *testing.T) {
 		inputs := mixed(t, rapid.Uint64().Draw(rt, "seed"), rate, rapid.IntRange(0, 60).Draw(rt, "records"))
 
 		var last catalog.Counts
-		result, err := Run(context.Background(), &sliceSource{records: records(inputs)}, synth.Contract(), st, cfg, func(c catalog.Counts) {
+		result, err := Run(context.Background(), &sliceSource{records: records(inputs)}, fixed(t, synth.Contract()), st, cfg, func(c catalog.Counts, _ []catalog.ContractUse) {
 			if c.Read <= last.Read || c.Read != c.Valid+c.Quarantined {
 				rt.Errorf("progress went from %+v to %+v", last, c)
 			}
@@ -311,7 +311,7 @@ func TestRunKeepsOrder(t *testing.T) {
 	t.Parallel()
 	st, _ := openStore(t)
 	inputs := mixed(t, 3, 0.3, 1000)
-	result, err := Run(context.Background(), &sliceSource{records: records(inputs)}, synth.Contract(), st, Config{Workers: 4, BatchRecords: 70}, nil)
+	result, err := Run(context.Background(), &sliceSource{records: records(inputs)}, fixed(t, synth.Contract()), st, Config{Workers: 4, BatchRecords: 70}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -331,7 +331,7 @@ func TestRunReasonLimits(t *testing.T) {
 	}
 	reasons := func(data [][]byte) []catalog.Reason {
 		st, _ := openStore(t)
-		result, err := Run(context.Background(), &sliceSource{records: data}, synth.Contract(), st, Config{Workers: 4, BatchRecords: 100}, nil)
+		result, err := Run(context.Background(), &sliceSource{records: data}, fixed(t, synth.Contract()), st, Config{Workers: 4, BatchRecords: 100}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -377,7 +377,7 @@ func TestRunBatchBytes(t *testing.T) {
 	st, _ := openStore(t)
 	all, _ := generate(t, 1, 0, 10)
 	rows := func(limit int) []int64 {
-		result, err := Run(context.Background(), &sliceSource{records: all}, synth.Contract(), st, Config{BatchBytes: limit}, nil)
+		result, err := Run(context.Background(), &sliceSource{records: all}, fixed(t, synth.Contract()), st, Config{BatchBytes: limit}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -406,7 +406,7 @@ func TestRunSameFilesWithAnyWorkers(t *testing.T) {
 	data := records(mixed(t, 2, 0.2, 1000))
 	run := func(workers int) Result {
 		st, _ := openStore(t)
-		result, err := Run(context.Background(), &sliceSource{records: data}, synth.Contract(), st, Config{Workers: workers, BatchRecords: 40}, nil)
+		result, err := Run(context.Background(), &sliceSource{records: data}, fixed(t, synth.Contract()), st, Config{Workers: workers, BatchRecords: 40}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -435,8 +435,8 @@ func TestRunBackpressure(t *testing.T) {
 		release := make(chan struct{})
 		done := make(chan error, 1)
 		go func() {
-			_, err := Run(context.Background(), src, synth.Contract(), st,
-				Config{Workers: workers, BatchRecords: perBatch}, func(catalog.Counts) { <-release })
+			_, err := Run(context.Background(), src, fixed(t, synth.Contract()), st,
+				Config{Workers: workers, BatchRecords: perBatch}, func(catalog.Counts, []catalog.ContractUse) { <-release })
 			done <- err
 		}()
 		eventually(t, "the reader to fill up", func() bool { return src.read.Load() >= limit })
@@ -489,7 +489,7 @@ func TestRunStops(t *testing.T) {
 				})
 				return test.stop(cancel)
 			}}
-			result, err := Run(ctx, src, synth.Contract(), st, Config{Workers: test.workers, BatchRecords: perBatch}, nil)
+			result, err := Run(ctx, src, fixed(t, synth.Contract()), st, Config{Workers: test.workers, BatchRecords: perBatch}, nil)
 			for _, want := range test.want {
 				if !errors.Is(err, want) {
 					t.Errorf("error %v, want %v", err, want)
@@ -518,7 +518,7 @@ func TestRunCancelWhileReaderWaits(t *testing.T) {
 	src := &sliceSource{records: all}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	_, err := Run(ctx, src, synth.Contract(), st, Config{Workers: 1, BatchRecords: 10}, func(catalog.Counts) {
+	_, err := Run(ctx, src, fixed(t, synth.Contract()), st, Config{Workers: 1, BatchRecords: 10}, func(catalog.Counts, []catalog.ContractUse) {
 		eventually(t, "the reader to fill up", func() bool { return src.read.Load() >= 30 })
 		cancel()
 	})
@@ -542,7 +542,7 @@ func TestRunCancelStopsReading(t *testing.T) {
 		}
 		return nil
 	}}
-	if _, err := Run(ctx, src, synth.Contract(), st, Config{}, nil); !errors.Is(err, context.Canceled) {
+	if _, err := Run(ctx, src, fixed(t, synth.Contract()), st, Config{}, nil); !errors.Is(err, context.Canceled) {
 		t.Errorf("error %v, want context.Canceled", err)
 	}
 	if got := src.read.Load(); got != 11 {
@@ -557,7 +557,7 @@ func TestRunCancelAtTheEnd(t *testing.T) {
 	all, _ := generate(t, 7, 0, 10)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	_, err := Run(ctx, &sliceSource{records: all}, synth.Contract(), st, Config{Workers: 1}, func(catalog.Counts) { cancel() })
+	_, err := Run(ctx, &sliceSource{records: all}, fixed(t, synth.Contract()), st, Config{Workers: 1}, func(catalog.Counts, []catalog.ContractUse) { cancel() })
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("error %v, want context.Canceled", err)
 	}
@@ -573,7 +573,7 @@ func BenchmarkRun(b *testing.B) {
 	}
 	b.SetBytes(size)
 	for b.Loop() {
-		result, err := Run(context.Background(), &sliceSource{records: all}, synth.Contract(), st, Config{}, nil)
+		result, err := Run(context.Background(), &sliceSource{records: all}, fixed(b, synth.Contract()), st, Config{}, nil)
 		if err != nil {
 			b.Fatal(err)
 		}

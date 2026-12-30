@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/John41x/Forkline/internal/contract"
@@ -36,24 +37,46 @@ type Reason struct {
 	Records int64 `json:"records"`
 }
 
+// ContractUse is the part of a load that was checked against one contract.
+type ContractUse struct {
+	ContractID  int64 `json:"contract_id"`
+	FirstBatch  int   `json:"first_batch"`  // from 0
+	FirstRecord int64 `json:"first_record"` // its place in the source, from 0
+	Counts
+	Breach *Breach `json:"breach"` // nil if no batch had too many quarantined records
+}
+
+// Breach is the first batch under a contract with too many quarantined records.
+type Breach struct {
+	Batch       int   `json:"batch"`
+	FirstRecord int64 `json:"first_record"`
+	Read        int64 `json:"read"`
+	Quarantined int64 `json:"quarantined"`
+	// Violation is the one that most records of the batch had.
+	contract.Violation
+}
+
 // Load is one run of ingestion into a branch.
 type Load struct {
 	ID         int64     `json:"id"`
 	Product    string    `json:"product"`
 	ProductID  int64     `json:"-"`
 	Branch     string    `json:"branch"`
-	ContractID int64     `json:"contract_id"`
+	ContractID int64     `json:"contract_id"` // the one it started with
 	Message    string    `json:"message"`
 	State      LoadState `json:"state"`
 	Counts
 	// Added is how many valid rows are new to the branch. Fewer than Valid means that
 	// some files were there already, for example from the same load run earlier.
-	Added      int64      `json:"added"`
-	CommitID   *int64     `json:"commit_id"` // nil until committed, or when nothing was new
-	Reasons    []Reason   `json:"reasons"`
-	Error      string     `json:"error"` // safe to show; the cause is only logged
-	StartedAt  time.Time  `json:"started_at"`
-	FinishedAt *time.Time `json:"finished_at"`
+	Added    int64    `json:"added"`
+	CommitID *int64   `json:"commit_id"` // nil until committed, or when nothing was new
+	Reasons  []Reason `json:"reasons"`
+	// Contracts are the ones it used, in order; never nil from a Loader or the catalog.
+	// Their counts add up to those of the load.
+	Contracts  []ContractUse `json:"contracts"`
+	Error      string        `json:"error"` // safe to show; the cause is only logged
+	StartedAt  time.Time     `json:"started_at"`
+	FinishedAt *time.Time    `json:"finished_at"`
 }
 
 // LoadFiles are the files a load wrote, in the order of the source.
@@ -82,6 +105,15 @@ func (c *Catalog) FinishLoad(ctx context.Context, load Load, files LoadFiles) (L
 		return Load{}, fmt.Errorf("finish load %d: files hold %d valid and %d quarantined rows, not %d and %d",
 			load.ID, rowsIn(files.Valid), rowsIn(files.Quarantined), load.Valid, load.Quarantined)
 	}
+	var used Counts
+	for _, use := range load.Contracts {
+		used.Read += use.Read
+		used.Valid += use.Valid
+		used.Quarantined += use.Quarantined
+	}
+	if used != load.Counts {
+		return Load{}, fmt.Errorf("finish load %d: contracts account for %+v, not %+v", load.ID, used, load.Counts)
+	}
 	if err := c.putObjects(ctx, append(append([]NewObject(nil), files.Valid...), files.Quarantined...)); err != nil {
 		return Load{}, err
 	}
@@ -102,6 +134,8 @@ func (c *Catalog) finishLoad(ctx context.Context, load Load, files LoadFiles) (L
 	if err != nil {
 		return Load{}, fmt.Errorf("encode reasons: %w", err)
 	}
+	load.Contracts = storable(load.Contracts)
+	uses := columnsOf(load.Contracts)
 	err = pgx.BeginFunc(ctx, c.pool, func(tx pgx.Tx) error {
 		if load.State == Succeeded {
 			head, err := getBranch(ctx, tx, load.ProductID, load.Branch)
@@ -117,21 +151,35 @@ func (c *Catalog) finishLoad(ctx context.Context, load Load, files LoadFiles) (L
 				load.CommitID = &result.commit.ID
 			}
 		}
+		// By the clock that set StartedAt, as the database's can be seconds away from it. That
+		// clock can be set back too.
+		finished := time.Now()
+		if finished.Before(load.StartedAt) {
+			finished = load.StartedAt
+		}
 		// The branch row is locked from here to the end, so what is left is kept short.
 		err := tx.QueryRow(ctx, `
 			WITH new_load AS (
 				INSERT INTO loads (id, product_id, branch, contract_id, message, state, read, valid,
-					quarantined, added, commit_id, reasons, error, started_at)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+					quarantined, added, commit_id, reasons, error, started_at, finished_at)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $28)
 				RETURNING finished_at
 			), files AS (
 				INSERT INTO quarantine_files (load_id, position, object_hash)
 				SELECT $1, f.position, f.hash FROM unnest($15::text[]) WITH ORDINALITY AS f (hash, position)
+			), uses AS (
+				INSERT INTO load_contracts (load_id, contract_id, first_batch, first_record, read, valid, quarantined,
+					breach_batch, breach_record, breach_read, breach_quarantined, breach_column, breach_rule)
+				SELECT $1, u.* FROM unnest($16::bigint[], $17::int[], $18::bigint[], $19::bigint[], $20::bigint[],
+					$21::bigint[], $22::int[], $23::bigint[], $24::bigint[], $25::bigint[], $26::text[], $27::text[]) AS u
 			)
 			SELECT finished_at FROM new_load`,
 			load.ID, load.ProductID, load.Branch, load.ContractID, load.Message, load.State, load.Read, load.Valid,
 			load.Quarantined, load.Added, load.CommitID, string(reasons), load.Error, load.StartedAt,
 			hashesOf(files.Quarantined),
+			uses.contractID, uses.firstBatch, uses.firstRecord, uses.read, uses.valid, uses.quarantined,
+			uses.breachBatch, uses.breachRecord, uses.breachRead, uses.breachQuarantined, uses.breachColumn, uses.breachRule,
+			finished,
 		).Scan(&load.FinishedAt)
 		if err != nil {
 			return fmt.Errorf("insert load: %w", err)
@@ -144,20 +192,80 @@ func (c *Catalog) finishLoad(ctx context.Context, load Load, files LoadFiles) (L
 	return load, nil
 }
 
+// storable returns a copy of the uses, never nil, as the database will hold them. A column
+// name from the data can contain U+0000, which Postgres text refuses, so it is replaced.
+func storable(uses []ContractUse) []ContractUse {
+	out := append([]ContractUse{}, uses...)
+	for i := range out {
+		if out[i].Breach != nil {
+			b := *out[i].Breach
+			b.Column = strings.ReplaceAll(b.Column, "\x00", "\uFFFD")
+			out[i].Breach = &b
+		}
+	}
+	return out
+}
+
+// useColumns are the uses of a load turned into one array for each database column.
+type useColumns struct {
+	contractID, firstRecord, read, valid, quarantined []int64
+	firstBatch                                        []int
+	// nil where there is no breach
+	breachBatch                                 []*int
+	breachRecord, breachRead, breachQuarantined []*int64
+	breachColumn, breachRule                    []*string
+}
+
+func columnsOf(uses []ContractUse) useColumns {
+	var c useColumns
+	for _, u := range uses {
+		c.contractID = append(c.contractID, u.ContractID)
+		c.firstBatch = append(c.firstBatch, u.FirstBatch)
+		c.firstRecord = append(c.firstRecord, u.FirstRecord)
+		c.read = append(c.read, u.Read)
+		c.valid = append(c.valid, u.Valid)
+		c.quarantined = append(c.quarantined, u.Quarantined)
+		var (
+			batch                     *int
+			record, read, quarantined *int64
+			column, rule              *string
+		)
+		if b := u.Breach; b != nil {
+			batch, record, read, quarantined = &b.Batch, &b.FirstRecord, &b.Read, &b.Quarantined
+			column, rule = &b.Column, new(string(b.Rule))
+		}
+		c.breachBatch = append(c.breachBatch, batch)
+		c.breachRecord = append(c.breachRecord, record)
+		c.breachRead = append(c.breachRead, read)
+		c.breachQuarantined = append(c.breachQuarantined, quarantined)
+		c.breachColumn = append(c.breachColumn, column)
+		c.breachRule = append(c.breachRule, rule)
+	}
+	return c
+}
+
 const loadColumns = `
 	l.id, p.name, l.product_id, l.branch, l.contract_id, l.message, l.state, l.read, l.valid,
-	l.quarantined, l.added, l.commit_id, l.reasons::text, l.error, l.started_at, l.finished_at
+	l.quarantined, l.added, l.commit_id, l.reasons::text, l.error, l.started_at, l.finished_at,
+	(SELECT coalesce(json_agg(json_build_object(
+			'contract_id', u.contract_id, 'first_batch', u.first_batch, 'first_record', u.first_record,
+			'read', u.read, 'valid', u.valid, 'quarantined', u.quarantined,
+			'breach', CASE WHEN u.breach_batch IS NOT NULL THEN json_build_object(
+				'batch', u.breach_batch, 'first_record', u.breach_record, 'read', u.breach_read,
+				'quarantined', u.breach_quarantined, 'column', u.breach_column, 'rule', u.breach_rule) END
+		) ORDER BY u.first_batch), '[]')::text
+		FROM load_contracts u WHERE u.load_id = l.id)
 	FROM loads l JOIN products p ON p.id = l.product_id`
 
 func scanLoad(row pgx.CollectableRow) (Load, error) {
 	var l Load
-	var reasons string
+	var reasons, contracts string
 	err := row.Scan(&l.ID, &l.Product, &l.ProductID, &l.Branch, &l.ContractID, &l.Message, &l.State, &l.Read, &l.Valid,
-		&l.Quarantined, &l.Added, &l.CommitID, &reasons, &l.Error, &l.StartedAt, &l.FinishedAt)
+		&l.Quarantined, &l.Added, &l.CommitID, &reasons, &l.Error, &l.StartedAt, &l.FinishedAt, &contracts)
 	if err != nil {
 		return Load{}, err
 	}
-	return l, json.Unmarshal([]byte(reasons), &l.Reasons)
+	return l, errors.Join(json.Unmarshal([]byte(reasons), &l.Reasons), json.Unmarshal([]byte(contracts), &l.Contracts))
 }
 
 // ListLoads returns the latest finished loads of every product, newest first.

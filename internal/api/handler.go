@@ -53,6 +53,7 @@ type Catalog interface {
 type Loader interface {
 	Start(ctx context.Context, product, branch, message string, src ingest.Source) (catalog.Load, error)
 	List(ctx context.Context) ([]catalog.Load, error)
+	SwapContract(v catalog.ContractVersion) (int, error)
 }
 
 // Quarantine reads the files that hold the records which broke their contract.
@@ -219,7 +220,16 @@ func (h handler) putContract(w http.ResponseWriter, r *http.Request) {
 		internalError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, version)
+	// Also when nothing changed, so that saving again repairs a swap that was missed.
+	running, err := h.loader.SwapContract(version)
+	if err != nil {
+		internalError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		catalog.ContractVersion
+		RunningLoads int `json:"running_loads"`
+	}{version, running})
 }
 
 // startLoad loads generated sample shipments into a branch, in the background.

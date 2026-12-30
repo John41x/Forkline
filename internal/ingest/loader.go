@@ -8,10 +8,10 @@ import (
 	"log/slog"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/John41x/Forkline/internal/catalog"
-	"github.com/John41x/Forkline/internal/contract"
 	"github.com/John41x/Forkline/internal/store"
 	"github.com/John41x/Forkline/internal/table"
 )
@@ -55,11 +55,26 @@ type Loader struct {
 	// loads holds the running loads, and the finished ones that could not be stored.
 	// Stored loads are listed from the catalog.
 	loads []*catalog.Load
+	// reading holds, by load ID, the loads whose Run has not returned.
+	reading map[int64]readingLoad
+	// swapped is the newest contract each product was swapped to, by product ID, for a
+	// load that read its contract before the swap and registers after it.
+	swapped map[int64]*Contract
+}
+
+// readingLoad is what a swap needs of a load. The reader of the load loads the pointer
+// without mu; only holders of mu store to it.
+type readingLoad struct {
+	productID int64
+	contract  *atomic.Pointer[Contract]
 }
 
 // NewLoader returns a loader whose loads stop when ctx is cancelled or Close is called.
 func NewLoader(ctx context.Context, c Catalog, s *store.Store, cfg Config) *Loader {
-	l := &Loader{catalog: c, store: s, cfg: cfg}
+	l := &Loader{
+		catalog: c, store: s, cfg: cfg,
+		reading: map[int64]readingLoad{}, swapped: map[int64]*Contract{},
+	}
 	l.ctx, l.cancel = context.WithCancel(ctx)
 	return l
 }
@@ -69,6 +84,10 @@ func NewLoader(ctx context.Context, c Catalog, s *store.Store, cfg Config) *Load
 // catalog.ErrNoContract, ErrBusy and ErrClosed.
 func (l *Loader) Start(ctx context.Context, product, branch, message string, src Source) (catalog.Load, error) {
 	version, err := l.catalog.CurrentContract(ctx, product)
+	if err != nil {
+		return catalog.Load{}, fmt.Errorf("start load: %w", err)
+	}
+	ct, err := NewContract(version)
 	if err != nil {
 		return catalog.Load{}, fmt.Errorf("start load: %w", err)
 	}
@@ -96,27 +115,63 @@ func (l *Loader) Start(ctx context.Context, product, branch, message string, src
 	if running >= maxRunning {
 		return catalog.Load{}, ErrBusy
 	}
+	// The one read above is out of date if a newer one was saved since.
+	if newer := l.swapped[version.ProductID]; newer != nil && newer.id > ct.id {
+		ct = newer
+	}
 	load := &catalog.Load{
 		ID: id, Product: product, ProductID: version.ProductID, Branch: branch,
-		ContractID: version.ID, Message: message, State: catalog.Running,
-		Reasons: []catalog.Reason{}, StartedAt: time.Now().UTC(),
+		ContractID: ct.id, Message: message, State: catalog.Running,
+		Reasons: []catalog.Reason{}, Contracts: []catalog.ContractUse{}, StartedAt: time.Now().UTC(),
 	}
 	l.loads = append(l.loads, load)
+	current := new(atomic.Pointer[Contract])
+	current.Store(ct)
+	l.reading[id] = readingLoad{productID: version.ProductID, contract: current}
 	// Added under the lock, so that Close cannot start waiting in between.
 	l.wg.Add(1)
-	go l.run(load, version.Contract, src)
+	go l.run(load, current.Load, src)
 	return snapshot(load), nil
 }
 
+// SwapContract makes v the contract of the running loads of its product, each from the next
+// batch it cuts, and returns how many loads that changed. A version that is not newer than
+// what a load has does not apply to it, as two saves can arrive out of order: IDs only grow.
+func (l *Loader) SwapContract(v catalog.ContractVersion) (int, error) {
+	ct, err := NewContract(v)
+	if err != nil {
+		return 0, fmt.Errorf("swap contract: %w", err)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if newest := l.swapped[v.ProductID]; newest == nil || newest.id < ct.id {
+		l.swapped[v.ProductID] = ct
+	}
+	changed := 0
+	for _, load := range l.reading {
+		if load.productID == v.ProductID && load.contract.Load().id < ct.id {
+			load.contract.Store(ct)
+			changed++
+		}
+	}
+	return changed, nil
+}
+
 // run does one load from start to finish.
-func (l *Loader) run(load *catalog.Load, ct contract.Contract, src Source) {
+func (l *Loader) run(load *catalog.Load, current func() *Contract, src Source) {
 	defer l.wg.Done()
 
-	result, err := Run(l.ctx, src, ct, l.store, l.cfg, func(counts catalog.Counts) {
+	result, err := Run(l.ctx, src, current, l.store, l.cfg, func(counts catalog.Counts, uses []catalog.ContractUse) {
 		l.mu.Lock()
-		defer l.mu.Unlock()
-		load.Counts = counts
+		before := load.Contracts
+		load.Counts, load.Contracts = counts, uses
+		l.mu.Unlock()
+		warnBreaches(load, before, uses)
 	})
+	// No batch is left to cut, so a swap has nothing to change.
+	l.mu.Lock()
+	delete(l.reading, load.ID)
+	l.mu.Unlock()
 	// A load that is stopping must not start to commit.
 	if err == nil {
 		err = l.ctx.Err()
@@ -154,6 +209,20 @@ func (l *Loader) run(load *catalog.Load, ct contract.Contract, src Source) {
 	}
 	*load = *stored
 	l.forget()
+}
+
+// warnBreaches logs the breaches that after has and before did not. It reads only the
+// fields of the load that never change while it runs.
+func warnBreaches(load *catalog.Load, before, after []catalog.ContractUse) {
+	for i, use := range after {
+		b := use.Breach
+		if b == nil || i < len(before) && before[i].Breach != nil {
+			continue
+		}
+		slog.Warn("too many records quarantined", "load", load.ID, "product", load.Product, "branch", load.Branch,
+			"contract", use.ContractID, "batch", b.Batch, "rate", float64(b.Quarantined)/float64(b.Read),
+			"column", b.Column, "rule", b.Rule)
+	}
 }
 
 // save stores a finished load. It returns nil once the catalog has it, and otherwise
@@ -231,6 +300,12 @@ func (l *Loader) forget() {
 func snapshot(load *catalog.Load) catalog.Load {
 	c := *load
 	c.Reasons = append([]catalog.Reason{}, load.Reasons...)
+	c.Contracts = append([]catalog.ContractUse{}, load.Contracts...)
+	for i, use := range c.Contracts {
+		if use.Breach != nil {
+			c.Contracts[i].Breach = new(*use.Breach)
+		}
+	}
 	if load.CommitID != nil {
 		c.CommitID = new(*load.CommitID)
 	}

@@ -68,6 +68,14 @@ type fakeLoader struct {
 	err      error
 	messages []string
 	records  []int // how many records each started source gave
+	swapped  []catalog.ContractVersion
+	running  int // loads a swap says it changed
+	swapErr  error
+}
+
+func (f *fakeLoader) SwapContract(v catalog.ContractVersion) (int, error) {
+	f.swapped = append(f.swapped, v)
+	return f.running, f.swapErr
 }
 
 func (f *fakeLoader) Start(ctx context.Context, product, branch, message string, src ingest.Source) (catalog.Load, error) {
@@ -418,5 +426,36 @@ func TestQuarantineReadError(t *testing.T) {
 	Handler(c, &fakeLoader{}, q).ServeHTTP(rec, httptest.NewRequest("GET", "/v1/loads/1/quarantine", nil))
 	if rec.Code != http.StatusInternalServerError || strings.Contains(rec.Body.String(), "/srv/data") {
 		t.Fatalf("status = %d, body %s; want 500 without the cause", rec.Code, rec.Body)
+	}
+}
+
+func TestPutContractSwapsRunningLoads(t *testing.T) {
+	put := func(l *fakeLoader) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("PUT", "/v1/products/shipments/contract", strings.NewReader(goodContract))
+		Handler(&fakeCatalog{}, l, &fakeQuarantine{}).ServeHTTP(rec, req)
+		return rec
+	}
+
+	l := &fakeLoader{running: 2}
+	rec := put(l)
+	var got struct {
+		ID           int64             `json:"id"`
+		Contract     contract.Contract `json:"contract"`
+		RunningLoads *int              `json:"running_loads"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != 200 || got.ID != 1 || len(got.Contract.Columns) != 1 || got.RunningLoads == nil || *got.RunningLoads != 2 {
+		t.Errorf("%d: %s", rec.Code, rec.Body)
+	}
+	if len(l.swapped) != 1 || l.swapped[0].ID != 1 || len(l.swapped[0].Contract.Columns) != 1 {
+		t.Errorf("swapped %+v, want the stored version", l.swapped)
+	}
+
+	rec = put(&fakeLoader{swapErr: errors.New("dial tcp 10.0.0.5: refused")})
+	if rec.Code != 500 || strings.Contains(rec.Body.String(), "10.0.0.5") {
+		t.Errorf("%d: %s", rec.Code, rec.Body)
 	}
 }

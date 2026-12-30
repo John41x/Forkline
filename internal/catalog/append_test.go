@@ -57,9 +57,13 @@ func TestLoadsAppendToBranch(t *testing.T) {
 			return Load{}, err
 		}
 		rows := rowsIn(files)
+		var uses []ContractUse
+		if rows > 0 {
+			uses = []ContractUse{{ContractID: contractID, Counts: Counts{Read: rows, Valid: rows}}}
+		}
 		return c.FinishLoad(ctx, Load{
 			ID: id, ProductID: productID, Branch: branch, ContractID: contractID, Message: "load", State: Succeeded,
-			Counts: Counts{Read: rows, Valid: rows}, StartedAt: time.Now(),
+			Counts: Counts{Read: rows, Valid: rows}, Contracts: uses, StartedAt: time.Now(),
 		}, LoadFiles{Valid: files})
 	}
 	// held returns what is on the dev branch: its hashes, in order, and their rows.
