@@ -41,6 +41,7 @@ const branchForms = new Map();
 // The same goes for the contract and load forms.
 const contractForms = new Map();
 const loadForms = new Map();
+const compareForms = new Map();
 // Quarantine details by load. A finished load does not change, so each is fetched once.
 const quarantines = new Map();
 let rendered = "";
@@ -360,6 +361,98 @@ function loadForm(product) {
   return view;
 }
 
+const count = (n) => n.toLocaleString();
+
+function rowList(title, rows, total) {
+  const view = el("div");
+  view.append(el("h4", title));
+  const list = el("ul", undefined, "rows");
+  for (const row of rows) {
+    const text = row.map((v) => `${v.column}: ${v.text}${v.truncated ? " (cut short)" : ""}`).join(", ");
+    list.append(el("li", text || "every value is empty"));
+  }
+  view.append(list);
+  if (total > rows.length) view.append(el("p", `Showing ${rows.length} of ${count(total)}.`));
+  return view;
+}
+
+function comparisonView(result) {
+  const view = el("div", undefined, "history");
+  const { from, to, files, columns } = result;
+  view.append(el("p", `${from.branch} (commit ${from.commit_id}) compared with ${to.branch} (commit ${to.commit_id})`));
+  const changed = files.removed + files.added > 0;
+  view.append(el("p", `Files: ${count(files.shared)} shared, ${count(files.removed)} removed, ${count(files.added)} added.` +
+    (changed ? " Only rows of the changed files were read." : "")));
+  if (result.rows_removed + result.rows_added + columns.length === 0) {
+    view.append(el("p", "No differences."));
+    return view;
+  }
+  view.append(el("p", `Rows removed: ${count(result.rows_removed)}. Rows added: ${count(result.rows_added)}.`));
+  if (columns.length > 0) {
+    const list = table(["Column", "Before", "After"]);
+    const types = (names) => names.join(", ") || "not there";
+    for (const column of columns) {
+      list.tBodies[0].insertRow().append(
+        el("td", column.name, "branch-name"),
+        el("td", types(column.before)),
+        el("td", types(column.after)),
+      );
+    }
+    view.append(list);
+  }
+  if (result.removed.length > 0) view.append(rowList("Removed rows", result.removed, result.rows_removed));
+  if (result.added.length > 0) view.append(rowList("Added rows", result.added, result.rows_added));
+  return view;
+}
+
+function newCompareForm(product) {
+  const before = el("select");
+  const after = el("select");
+  const button = el("button", "Compare");
+  const message = el("p");
+  message.setAttribute("role", "status");
+  const output = el("div");
+
+  const form = el("form", undefined, "field");
+  form.append(labelled("Before", before), labelled("After", after), button);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    // Disabled until the answer is here, so answers cannot arrive out of order.
+    button.disabled = true;
+    message.className = "";
+    message.textContent = "Comparing";
+    output.replaceChildren();
+    try {
+      const query = new URLSearchParams({ from: before.value, to: after.value });
+      output.append(comparisonView(await request(`/v1/products/${encodeURIComponent(product)}/diff?${query}`)));
+      message.textContent = "";
+    } catch (err) {
+      message.className = "error";
+      message.textContent = err.message;
+    } finally {
+      button.disabled = false;
+    }
+  });
+
+  const view = el("details", undefined, "panel");
+  view.append(el("summary", "Compare branches"), form, message, output);
+  return { view, before, after, untouched: true };
+}
+
+function compareForm(product) {
+  if (!compareForms.has(product.name)) compareForms.set(product.name, newCompareForm(product.name));
+  const form = compareForms.get(product.name);
+  const names = product.branches.map((b) => b.name);
+  setBranches(form.before, names);
+  setBranches(form.after, names);
+  // Comparing a branch with itself is no use, so start with two different ones.
+  if (form.untouched && names.length > 1) {
+    form.after.value = names[1];
+    form.untouched = false;
+  }
+  return form.view;
+}
+
 function newRows(load) {
   if (load.state === "running") return "pending";
   const added = load.added.toLocaleString();
@@ -545,7 +638,7 @@ function renderProducts() {
       branchForm(product),
       contractForm(product),
     );
-    if (product.branches.length) section.append(loadForm(product));
+    if (product.branches.length) section.append(loadForm(product), compareForm(product));
     return section;
   }));
 }

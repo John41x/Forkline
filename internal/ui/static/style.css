@@ -51,6 +51,9 @@ td { vertical-align: top; }
 .commit-message { white-space: pre-wrap; }
 .history { margin: 0 0 .75rem; padding-left: .75rem; border-left: 2px solid var(--line); }
 .product .error { color: var(--bad); }
+h4 { font-size: 1rem; font-weight: 500; margin: .75rem 0 0; }
+.rows { margin: .25rem 0 0; padding: 0; list-style: none; font: .875rem/1.4 ui-monospace, monospace; }
+.rows li { padding: .3rem 0; border-top: 1px solid var(--line); white-space: pre-wrap; overflow-wrap: anywhere; }
 #products { margin-top: 1rem; }
 .panel { margin-top: .5rem; }
 .panel summary { width: fit-content; color: var(--accent); cursor: pointer; }

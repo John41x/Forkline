@@ -2,7 +2,8 @@
 
 Branching, quarantine and deployment tracing for Parquet datasets, written in Go.
 
-Early work in progress. You need Go and a running Docker daemon.
+Early work in progress. You need Go, a C compiler (for DuckDB) and
+a running Docker daemon.
 
 - `make check` runs formatting, vet and race-enabled tests. The catalog tests
   start a disposable PostgreSQL container.

@@ -1,10 +1,11 @@
-// Package table writes rows to immutable Parquet files in the store.
+// Package table writes rows to immutable Parquet files in the store, and reads their columns back.
 package table
 
 import (
 	"bytes"
 	"errors"
 	"fmt"
+	"os"
 	"time"
 	"unicode/utf8"
 
@@ -24,6 +25,16 @@ const (
 	Timestamp Type = "timestamp" // Go time.Time, stored as UTC microseconds
 	Bytes     Type = "bytes"     // Go []byte, any bytes; not a type that contracts offer
 )
+
+// leaves says how each type is stored.
+var leaves = map[Type]parquet.Node{
+	String:    parquet.String(),
+	Int64:     parquet.Int(64),
+	Float64:   parquet.Leaf(parquet.DoubleType),
+	Bool:      parquet.Leaf(parquet.BooleanType),
+	Timestamp: parquet.Timestamp(parquet.Microsecond),
+	Bytes:     parquet.Leaf(parquet.ByteArrayType),
+}
 
 // Column describes one column of a file.
 type Column struct {
@@ -282,21 +293,8 @@ func groupOf(columns []Column) (parquet.Group, error) {
 		if _, ok := group[column.Name]; ok {
 			return nil, fmt.Errorf("column %q appears twice", column.Name)
 		}
-		var node parquet.Node
-		switch column.Type {
-		case String:
-			node = parquet.String()
-		case Int64:
-			node = parquet.Int(64)
-		case Float64:
-			node = parquet.Leaf(parquet.DoubleType)
-		case Bool:
-			node = parquet.Leaf(parquet.BooleanType)
-		case Timestamp:
-			node = parquet.Timestamp(parquet.Microsecond)
-		case Bytes:
-			node = parquet.Leaf(parquet.ByteArrayType)
-		default:
+		node, ok := leaves[column.Type]
+		if !ok {
 			return nil, fmt.Errorf("column %q has unknown type %q", column.Name, column.Type)
 		}
 		if column.Nullable {
@@ -305,4 +303,47 @@ func groupOf(columns []Column) (parquet.Group, error) {
 		group[column.Name] = node
 	}
 	return group, nil
+}
+
+// Columns reads the columns of a stored file from its footer, in their order in the file.
+func Columns(s *store.Store, hash string) ([]Column, error) {
+	path, err := s.Path(hash)
+	if err != nil {
+		return nil, fmt.Errorf("read columns: %w", err)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("read columns: %w", err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("read columns: %w", err)
+	}
+	footer, err := parquet.OpenFile(file, info.Size(), parquet.SkipPageIndex(true), parquet.SkipBloomFilters(true))
+	if err != nil {
+		return nil, fmt.Errorf("read columns of %s: %w", hash, err)
+	}
+	fields := footer.Schema().Fields()
+	columns := make([]Column, len(fields))
+	for i, field := range fields {
+		kind, ok := typeOf(field)
+		if !ok {
+			return nil, fmt.Errorf("read columns of %s: column %q has an unsupported type", hash, field.Name())
+		}
+		columns[i] = Column{Name: field.Name(), Type: kind, Nullable: field.Optional()}
+	}
+	return columns, nil
+}
+
+func typeOf(node parquet.Node) (Type, bool) {
+	if !node.Leaf() || node.Repeated() {
+		return "", false
+	}
+	for kind, leaf := range leaves {
+		if parquet.EqualTypes(node.Type(), leaf.Type()) {
+			return kind, true
+		}
+	}
+	return "", false
 }

@@ -10,10 +10,12 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	"github.com/John41x/Forkline/internal/api"
 	"github.com/John41x/Forkline/internal/catalog"
+	"github.com/John41x/Forkline/internal/diff"
 	"github.com/John41x/Forkline/internal/ingest"
 	"github.com/John41x/Forkline/internal/quarantine"
 	"github.com/John41x/Forkline/internal/store"
@@ -57,10 +59,13 @@ func run(ctx context.Context, addr, dataDir, databaseURL string) error {
 	loader := ingest.NewLoader(ctx, cat, files, ingest.Config{})
 	defer loader.Close()
 
+	// On the data disk, as the system's temp directory may be in memory.
+	differ := diff.New(files, diff.Config{SpillDir: filepath.Join(dataDir, "tmp")})
+
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", addr, err)
 	}
 	slog.Info("listening", "addr", ln.Addr().String())
-	return api.Serve(ctx, ln, api.Handler(cat, loader, quarantine.Reader{Store: files}))
+	return api.Serve(ctx, ln, api.Handler(cat, loader, quarantine.Reader{Store: files}, differ))
 }

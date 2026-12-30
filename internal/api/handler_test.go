@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"iter"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/John41x/Forkline/internal/catalog"
 	"github.com/John41x/Forkline/internal/contract"
+	"github.com/John41x/Forkline/internal/diff"
 	"github.com/John41x/Forkline/internal/ingest"
 	"github.com/John41x/Forkline/internal/quarantine"
 	"github.com/John41x/Forkline/internal/synth"
@@ -26,6 +28,7 @@ type fakeCatalog struct {
 	put     []contract.Contract
 	load    catalog.Load
 	files   []catalog.Object
+	heads   map[string]int64 // by branch; the commit's only file is named after its number
 }
 
 func (f *fakeCatalog) GetLoad(context.Context, int64) (catalog.Load, []catalog.Object, error) {
@@ -130,7 +133,18 @@ func (f *fakeCatalog) CreateEmptyBranch(_ context.Context, product, name string)
 	return catalog.Branch{Name: name}, nil
 }
 
-func (f *fakeCatalog) BranchHistory(context.Context, string, string, int) ([]catalog.Commit, error) {
+func (f *fakeCatalog) CommitObjects(_ context.Context, id int64) ([]catalog.Object, error) {
+	return []catalog.Object{{Hash: fmt.Sprint(id)}}, f.err
+}
+
+func (f *fakeCatalog) BranchHistory(_ context.Context, _, branch string, _ int) ([]catalog.Commit, error) {
+	if f.heads != nil {
+		id, ok := f.heads[branch]
+		if !ok {
+			return nil, catalog.ErrNotFound
+		}
+		return []catalog.Commit{{ID: id}}, f.err
+	}
 	return []catalog.Commit{}, f.err
 }
 
@@ -187,7 +201,7 @@ func TestRoutes(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			f := &fakeCatalog{err: tt.catalogErr}
 			rec := httptest.NewRecorder()
-			Handler(f, &fakeLoader{}, &fakeQuarantine{}).ServeHTTP(rec, httptest.NewRequest(tt.method, tt.path, strings.NewReader(tt.body)))
+			Handler(f, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{}).ServeHTTP(rec, httptest.NewRequest(tt.method, tt.path, strings.NewReader(tt.body)))
 			if rec.Code != tt.want {
 				t.Fatalf("status = %d, want %d", rec.Code, tt.want)
 			}
@@ -210,7 +224,7 @@ func TestCreateBranchSource(t *testing.T) {
 	} {
 		f := &fakeCatalog{}
 		rec := httptest.NewRecorder()
-		Handler(f, &fakeLoader{}, &fakeQuarantine{}).ServeHTTP(rec, httptest.NewRequest("POST", "/v1/products/shipments/branches", strings.NewReader(body)))
+		Handler(f, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{}).ServeHTTP(rec, httptest.NewRequest("POST", "/v1/products/shipments/branches", strings.NewReader(body)))
 		if len(f.created) != 1 || f.created[0] != want {
 			t.Errorf("%s created %q, want %q", body, f.created, want)
 		}
@@ -222,7 +236,7 @@ func TestRejectsCrossSitePosts(t *testing.T) {
 	req := httptest.NewRequest("POST", "/v1/products", strings.NewReader(`{"name":"shipments"}`))
 	req.Header.Set("Sec-Fetch-Site", "cross-site")
 	rec := httptest.NewRecorder()
-	Handler(f, &fakeLoader{}, &fakeQuarantine{}).ServeHTTP(rec, req)
+	Handler(f, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{}).ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden || len(f.created) != 0 {
 		t.Fatalf("status = %d, created = %v; want 403 and nothing created", rec.Code, f.created)
 	}
@@ -231,7 +245,7 @@ func TestRejectsCrossSitePosts(t *testing.T) {
 func startLoad(l *fakeLoader, body string) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest("POST", "/v1/products/shipments/branches/main/loads", strings.NewReader(body))
-	Handler(&fakeCatalog{}, l, &fakeQuarantine{}).ServeHTTP(rec, req)
+	Handler(&fakeCatalog{}, l, &fakeQuarantine{}, &fakeDiffer{}).ServeHTTP(rec, req)
 	return rec
 }
 
@@ -304,7 +318,7 @@ func TestPutContractInput(t *testing.T) {
 		f := &fakeCatalog{}
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest("PUT", "/v1/products/shipments/contract", strings.NewReader(tt.body))
-		Handler(f, &fakeLoader{}, &fakeQuarantine{}).ServeHTTP(rec, req)
+		Handler(f, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{}).ServeHTTP(rec, req)
 
 		var got struct{ Error string }
 		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
@@ -320,7 +334,7 @@ func TestPutContractInput(t *testing.T) {
 // The console offers the example as a starting point, so saving it unchanged must work.
 func TestExampleContractCanBeSaved(t *testing.T) {
 	f := &fakeCatalog{}
-	h := Handler(f, &fakeLoader{}, &fakeQuarantine{})
+	h := Handler(f, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{})
 	example := httptest.NewRecorder()
 	h.ServeHTTP(example, httptest.NewRequest("GET", "/v1/examples/shipment-contract", nil))
 	rec := httptest.NewRecorder()
@@ -333,7 +347,7 @@ func TestExampleContractCanBeSaved(t *testing.T) {
 func TestListLoadsError(t *testing.T) {
 	rec := httptest.NewRecorder()
 	l := &fakeLoader{err: errors.New("dial tcp 10.0.0.5: refused")}
-	Handler(&fakeCatalog{}, l, &fakeQuarantine{}).ServeHTTP(rec, httptest.NewRequest("GET", "/v1/loads", nil))
+	Handler(&fakeCatalog{}, l, &fakeQuarantine{}, &fakeDiffer{}).ServeHTTP(rec, httptest.NewRequest("GET", "/v1/loads", nil))
 	if rec.Code != http.StatusInternalServerError || strings.Contains(rec.Body.String(), "10.0.0.5") {
 		t.Fatalf("status = %d, body %s; want 500 without the cause", rec.Code, rec.Body)
 	}
@@ -348,7 +362,7 @@ type quarantineAnswer struct {
 func getQuarantine(t *testing.T, c *fakeCatalog, q *fakeQuarantine) quarantineAnswer {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	Handler(c, &fakeLoader{}, q).ServeHTTP(rec, httptest.NewRequest("GET", "/v1/loads/1/quarantine", nil))
+	Handler(c, &fakeLoader{}, q, &fakeDiffer{}).ServeHTTP(rec, httptest.NewRequest("GET", "/v1/loads/1/quarantine", nil))
 	var got quarantineAnswer
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body %s", rec.Code, rec.Body)
@@ -423,7 +437,7 @@ func TestQuarantineReadError(t *testing.T) {
 		err:   errors.New("open /srv/data/a: permission denied"),
 	}
 	rec := httptest.NewRecorder()
-	Handler(c, &fakeLoader{}, q).ServeHTTP(rec, httptest.NewRequest("GET", "/v1/loads/1/quarantine", nil))
+	Handler(c, &fakeLoader{}, q, &fakeDiffer{}).ServeHTTP(rec, httptest.NewRequest("GET", "/v1/loads/1/quarantine", nil))
 	if rec.Code != http.StatusInternalServerError || strings.Contains(rec.Body.String(), "/srv/data") {
 		t.Fatalf("status = %d, body %s; want 500 without the cause", rec.Code, rec.Body)
 	}
@@ -433,7 +447,7 @@ func TestPutContractSwapsRunningLoads(t *testing.T) {
 	put := func(l *fakeLoader) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest("PUT", "/v1/products/shipments/contract", strings.NewReader(goodContract))
-		Handler(&fakeCatalog{}, l, &fakeQuarantine{}).ServeHTTP(rec, req)
+		Handler(&fakeCatalog{}, l, &fakeQuarantine{}, &fakeDiffer{}).ServeHTTP(rec, req)
 		return rec
 	}
 
@@ -457,5 +471,59 @@ func TestPutContractSwapsRunningLoads(t *testing.T) {
 	rec = put(&fakeLoader{swapErr: errors.New("dial tcp 10.0.0.5: refused")})
 	if rec.Code != 500 || strings.Contains(rec.Body.String(), "10.0.0.5") {
 		t.Errorf("%d: %s", rec.Code, rec.Body)
+	}
+}
+
+type fakeDiffer struct {
+	compared [][]catalog.Object
+	result   diff.Result
+	err      error
+}
+
+func (f *fakeDiffer) Compare(_ context.Context, before, after []catalog.Object) (diff.Result, error) {
+	f.compared = append(f.compared, before, after)
+	return f.result, f.err
+}
+
+func TestCompareBranches(t *testing.T) {
+	d := &fakeDiffer{result: diff.Result{RowsAdded: 7, Columns: []diff.ColumnChange{}, Removed: []diff.Row{}, Added: []diff.Row{}}}
+	h := Handler(&fakeCatalog{heads: map[string]int64{"uat": 3, "dev": 5}}, &fakeLoader{}, &fakeQuarantine{}, d)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/products/p/diff?from=uat&to=dev", nil))
+	want := `{"from":{"branch":"uat","commit_id":3},"to":{"branch":"dev","commit_id":5},` +
+		`"files":{"shared":0,"removed":0,"added":0},"columns":[],"rows_removed":0,"rows_added":7,"removed":[],"added":[]}`
+	if got := strings.TrimSpace(rec.Body.String()); rec.Code != 200 || got != want {
+		t.Fatalf("got %d %s, want %s", rec.Code, got, want)
+	}
+	if len(d.compared) != 2 || d.compared[0][0].Hash != "3" || d.compared[1][0].Hash != "5" {
+		t.Fatalf("compared %v, want the files of commit 3 and then those of 5", d.compared)
+	}
+}
+
+func TestCompareBranchesErrors(t *testing.T) {
+	secret := errors.New("open /secret/path")
+	for _, tt := range []struct {
+		name, query string
+		err         error
+		want        int
+	}{
+		{"no from", "to=dev", nil, 400},
+		{"no to", "from=dev", nil, 400},
+		{"unknown from", "from=x&to=dev", nil, 404},
+		{"unknown to", "from=dev&to=x", nil, 404},
+		{"comparison fails", "from=dev&to=dev", secret, 500},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			d := &fakeDiffer{err: tt.err}
+			h := Handler(&fakeCatalog{heads: map[string]int64{"dev": 5}}, &fakeLoader{}, &fakeQuarantine{}, d)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/products/p/diff?"+tt.query, nil))
+			if rec.Code != tt.want || strings.Contains(rec.Body.String(), "secret") {
+				t.Fatalf("got %d %s, want %d without the cause", rec.Code, rec.Body, tt.want)
+			}
+			if tt.want == 404 && !strings.Contains(rec.Body.String(), `\"x\"`) {
+				t.Errorf("%s does not name the missing branch", rec.Body)
+			}
+		})
 	}
 }

@@ -17,6 +17,7 @@ import (
 
 	"github.com/John41x/Forkline/internal/catalog"
 	"github.com/John41x/Forkline/internal/contract"
+	"github.com/John41x/Forkline/internal/diff"
 	"github.com/John41x/Forkline/internal/ingest"
 	"github.com/John41x/Forkline/internal/quarantine"
 	"github.com/John41x/Forkline/internal/synth"
@@ -44,6 +45,7 @@ type Catalog interface {
 	ForkBranch(ctx context.Context, product, name, from string) (catalog.Branch, error)
 	CreateEmptyBranch(ctx context.Context, product, name string) (catalog.Branch, error)
 	BranchHistory(ctx context.Context, product, branch string, limit int) ([]catalog.Commit, error)
+	CommitObjects(ctx context.Context, commitID int64) ([]catalog.Object, error)
 	PutContract(ctx context.Context, product string, ct contract.Contract) (catalog.ContractVersion, error)
 	CurrentContract(ctx context.Context, product string) (catalog.ContractVersion, error)
 	GetLoad(ctx context.Context, id int64) (catalog.Load, []catalog.Object, error)
@@ -61,15 +63,21 @@ type Quarantine interface {
 	Read(hash string) iter.Seq2[quarantine.Record, error]
 }
 
+// Differ compares the rows of two versions of a product.
+type Differ interface {
+	Compare(ctx context.Context, before, after []catalog.Object) (diff.Result, error)
+}
+
 type handler struct {
 	catalog    Catalog
 	loader     Loader
 	quarantine Quarantine
+	differ     Differ
 }
 
 // Handler returns the control plane's routes and web console.
-func Handler(c Catalog, l Loader, q Quarantine) http.Handler {
-	h := handler{catalog: c, loader: l, quarantine: q}
+func Handler(c Catalog, l Loader, q Quarantine, d Differ) http.Handler {
+	h := handler{catalog: c, loader: l, quarantine: q, differ: d}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
@@ -79,6 +87,7 @@ func Handler(c Catalog, l Loader, q Quarantine) http.Handler {
 	mux.HandleFunc("POST /v1/products", h.createProduct)
 	mux.HandleFunc("POST /v1/products/{product}/branches", h.createBranch)
 	mux.HandleFunc("GET /v1/products/{product}/branches/{branch}/commits", h.branchHistory)
+	mux.HandleFunc("GET /v1/products/{product}/diff", h.compareBranches)
 	mux.HandleFunc("GET /v1/products/{product}/contract", h.currentContract)
 	mux.HandleFunc("PUT /v1/products/{product}/contract", h.putContract)
 	mux.HandleFunc("GET /v1/examples/shipment-contract", func(w http.ResponseWriter, _ *http.Request) {
@@ -183,6 +192,51 @@ func (h handler) branchHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"commits": commits})
+}
+
+type comparedBranch struct {
+	Branch   string `json:"branch"`
+	CommitID int64  `json:"commit_id"`
+}
+
+// compareBranches says how the branch "to" differs from the branch "from".
+func (h handler) compareBranches(w http.ResponseWriter, r *http.Request) {
+	names := []string{r.URL.Query().Get("from"), r.URL.Query().Get("to")}
+	if names[0] == "" || names[1] == "" {
+		writeError(w, http.StatusBadRequest, "from and to must each name a branch")
+		return
+	}
+	var branches [2]comparedBranch
+	var files [2][]catalog.Object
+	for i, name := range names {
+		head, err := h.catalog.BranchHistory(r.Context(), r.PathValue("product"), name, 1)
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeError(w, http.StatusNotFound, fmt.Sprintf("no product with that name, or it has no branch %q", name))
+			return
+		}
+		if err == nil {
+			branches[i] = comparedBranch{name, head[0].ID}
+			// A commit never changes, so it does not matter if the branch moves from here on.
+			files[i], err = h.catalog.CommitObjects(r.Context(), head[0].ID)
+		}
+		if err != nil {
+			internalError(w, r, err)
+			return
+		}
+	}
+	result, err := h.differ.Compare(r.Context(), files[0], files[1])
+	if r.Context().Err() != nil {
+		return // The client has gone, which also stops the comparison.
+	}
+	if err != nil {
+		internalError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		From comparedBranch `json:"from"`
+		To   comparedBranch `json:"to"`
+		diff.Result
+	}{branches[0], branches[1], result})
 }
 
 func (h handler) currentContract(w http.ResponseWriter, r *http.Request) {

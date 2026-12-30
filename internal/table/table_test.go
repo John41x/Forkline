@@ -611,3 +611,48 @@ func TestEmptyFile(t *testing.T) {
 		t.Errorf("rows %d, File.Rows %d, footer %d, columns %v", len(rows), file.Rows, stored.NumRows(), names)
 	}
 }
+
+func TestColumnsRoundTrip(t *testing.T) {
+	s := open(t, t.TempDir())
+	var columns []Column
+	for i, kind := range []Type{String, Int64, Float64, Bool, Timestamp, Bytes} {
+		columns = append(columns, Column{fmt.Sprintf("c%d", i), kind, false}, Column{fmt.Sprintf("d%d", i), kind, true})
+	}
+	columns = append(columns, Column{"a", Int64, true}, Column{"A", String, true}, Column{"a\x00b", Bool, true})
+	file, err := write(s, columns, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Columns(s, file.Hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Files keep their columns in name order.
+	slices.SortFunc(columns, func(a, b Column) int { return strings.Compare(a.Name, b.Name) })
+	if !slices.Equal(got, columns) {
+		t.Fatalf("got %v, want %v", got, columns)
+	}
+}
+
+func TestColumnsOfOtherFiles(t *testing.T) {
+	s := open(t, t.TempDir())
+	if _, err := Columns(s, strings.Repeat("0", 64)); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("unknown file: got %v, want ErrNotFound", err)
+	}
+	w, err := s.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Abort()
+	foreign := parquet.NewWriter(w, parquet.NewSchema("x", parquet.Group{"n": parquet.Int(32)}))
+	if err := foreign.Close(); err != nil {
+		t.Fatal(err)
+	}
+	object, err := w.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Columns(s, object.Hash); err == nil {
+		t.Error("a type this package never writes was accepted")
+	}
+}
