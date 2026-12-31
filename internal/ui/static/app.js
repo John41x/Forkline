@@ -182,8 +182,10 @@ function setBranches(select, names, extra = []) {
   const values = [...names, ...extra];
   if (JSON.stringify([...select.options].map((option) => option.value)) === JSON.stringify(values)) return;
   const chosen = select.value;
+  // An extra was only chosen if there was something else to choose.
+  const kept = select.options.length > 1 ? values : names;
   select.replaceChildren(...values.map((name) => new Option(name || "nothing (empty)", name)));
-  select.value = names.includes(chosen) ? chosen : names[0] ?? "";
+  select.value = kept.includes(chosen) ? chosen : names[0] ?? "";
 }
 
 function branchForm(product) {
