@@ -32,7 +32,8 @@ const (
 	shownRecords = 50    // quarantined records in one answer
 	shownBytes   = 2_000 // of each record's text
 	loadRule     = "request body must be a JSON object with records (a whole number from 1 to 10,000,000), " +
-		"and optionally seed (a whole number, 0 or more) and fault_rate (a number from 0 to 1)"
+		"and optionally seed (a whole number, 0 or more), fault_rate (a number from 0 to 1) and drift " +
+		"(weight_converted_twice, delivery_dates_lost or one_carrier)"
 )
 
 var validName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
@@ -66,6 +67,7 @@ type Quarantine interface {
 // Differ compares the rows of two versions of a product.
 type Differ interface {
 	Compare(ctx context.Context, before, after []catalog.Object) (diff.Result, error)
+	Drift(ctx context.Context, before, after []catalog.Object) (diff.DriftResult, error)
 }
 
 type handler struct {
@@ -88,6 +90,7 @@ func Handler(c Catalog, l Loader, q Quarantine, d Differ) http.Handler {
 	mux.HandleFunc("POST /v1/products/{product}/branches", h.createBranch)
 	mux.HandleFunc("GET /v1/products/{product}/branches/{branch}/commits", h.branchHistory)
 	mux.HandleFunc("GET /v1/products/{product}/diff", h.compareBranches)
+	mux.HandleFunc("GET /v1/products/{product}/drift", h.checkDrift)
 	mux.HandleFunc("GET /v1/products/{product}/contract", h.currentContract)
 	mux.HandleFunc("PUT /v1/products/{product}/contract", h.putContract)
 	mux.HandleFunc("GET /v1/examples/shipment-contract", func(w http.ResponseWriter, _ *http.Request) {
@@ -199,20 +202,19 @@ type comparedBranch struct {
 	CommitID int64  `json:"commit_id"`
 }
 
-// compareBranches says how the branch "to" differs from the branch "from".
-func (h handler) compareBranches(w http.ResponseWriter, r *http.Request) {
+// twoBranches reads the files of the branches named in "from" and "to". If it returns false,
+// it has already answered the request.
+func (h handler) twoBranches(w http.ResponseWriter, r *http.Request) (branches [2]comparedBranch, files [2][]catalog.Object, ok bool) {
 	names := []string{r.URL.Query().Get("from"), r.URL.Query().Get("to")}
 	if names[0] == "" || names[1] == "" {
 		writeError(w, http.StatusBadRequest, "from and to must each name a branch")
-		return
+		return branches, files, false
 	}
-	var branches [2]comparedBranch
-	var files [2][]catalog.Object
 	for i, name := range names {
 		head, err := h.catalog.BranchHistory(r.Context(), r.PathValue("product"), name, 1)
 		if errors.Is(err, catalog.ErrNotFound) {
 			writeError(w, http.StatusNotFound, fmt.Sprintf("no product with that name, or it has no branch %q", name))
-			return
+			return branches, files, false
 		}
 		if err == nil {
 			branches[i] = comparedBranch{name, head[0].ID}
@@ -221,8 +223,17 @@ func (h handler) compareBranches(w http.ResponseWriter, r *http.Request) {
 		}
 		if err != nil {
 			internalError(w, r, err)
-			return
+			return branches, files, false
 		}
+	}
+	return branches, files, true
+}
+
+// compareBranches says how the rows of the branch "to" differ from those of the branch "from".
+func (h handler) compareBranches(w http.ResponseWriter, r *http.Request) {
+	branches, files, ok := h.twoBranches(w, r)
+	if !ok {
+		return
 	}
 	result, err := h.differ.Compare(r.Context(), files[0], files[1])
 	if r.Context().Err() != nil {
@@ -236,6 +247,27 @@ func (h handler) compareBranches(w http.ResponseWriter, r *http.Request) {
 		From comparedBranch `json:"from"`
 		To   comparedBranch `json:"to"`
 		diff.Result
+	}{branches[0], branches[1], result})
+}
+
+// checkDrift says whether the data that the branch "to" adds looks like that of the branch "from".
+func (h handler) checkDrift(w http.ResponseWriter, r *http.Request) {
+	branches, files, ok := h.twoBranches(w, r)
+	if !ok {
+		return
+	}
+	result, err := h.differ.Drift(r.Context(), files[0], files[1])
+	if r.Context().Err() != nil {
+		return // The client has gone, which also stops the check.
+	}
+	if err != nil {
+		internalError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		From comparedBranch `json:"from"`
+		To   comparedBranch `json:"to"`
+		diff.DriftResult
 	}{branches[0], branches[1], result})
 }
 
@@ -289,9 +321,10 @@ func (h handler) putContract(w http.ResponseWriter, r *http.Request) {
 // startLoad loads generated sample shipments into a branch, in the background.
 func (h handler) startLoad(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Records   int64   `json:"records"`
-		Seed      *uint64 `json:"seed"`
-		FaultRate float64 `json:"fault_rate"`
+		Records   int64       `json:"records"`
+		Seed      *uint64     `json:"seed"`
+		FaultRate float64     `json:"fault_rate"`
+		Drift     synth.Drift `json:"drift"`
 	}
 	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes)).Decode(&body)
 	if err != nil || body.Records < 1 || body.Records > maxRecords || body.FaultRate < 0 || body.FaultRate > 1 {
@@ -302,13 +335,17 @@ func (h handler) startLoad(w http.ResponseWriter, r *http.Request) {
 	if body.Seed != nil {
 		seed = *body.Seed
 	}
-	src, err := synth.NewSource(synth.Config{Seed: seed, FaultRate: body.FaultRate}, body.Records)
+	src, err := synth.NewSource(synth.Config{Seed: seed, FaultRate: body.FaultRate, Drift: body.Drift}, body.Records)
 	if err != nil {
-		internalError(w, r, err)
+		// Only an unknown drift is left to be wrong.
+		writeError(w, http.StatusBadRequest, loadRule)
 		return
 	}
 	message := fmt.Sprintf("sample load: %d records, seed %d, fault rate %s",
 		body.Records, seed, strconv.FormatFloat(body.FaultRate, 'f', -1, 64))
+	if body.Drift != "" {
+		message += ", drift " + string(body.Drift)
+	}
 
 	load, err := h.loader.Start(r.Context(), r.PathValue("product"), r.PathValue("branch"), message, src)
 	switch {

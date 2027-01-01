@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json/v2"
 	"io"
+	"maps"
 	"math"
 	"slices"
 	"testing"
@@ -221,6 +222,7 @@ func TestBadConfig(t *testing.T) {
 		"unknown rule":   {Faults: []contract.Rule{"typo"}},
 		"empty rule":     {Faults: []contract.Rule{""}},
 		"duplicate rule": {Faults: []contract.Rule{contract.Null, contract.Missing, contract.Null}},
+		"unknown drift":  {Drift: "typo"},
 	} {
 		if _, err := New(cfg); err == nil {
 			t.Errorf("%s was accepted", name)
@@ -240,6 +242,92 @@ func TestRecordsAreNotOverwritten(t *testing.T) {
 		if !bytes.Equal(kept[i], copies[i]) {
 			t.Fatalf("record %d changed to %s", i, kept[i])
 		}
+	}
+}
+
+func TestDriftChangesOnlyItsColumn(t *testing.T) {
+	validator, err := Contract().Validator()
+	if err != nil {
+		t.Fatal(err)
+	}
+	decode := func(record Record) map[string]any {
+		var values map[string]any
+		if err := json.Unmarshal(record.JSON, &values); err != nil {
+			t.Fatalf("%s: %v", record.JSON, err)
+		}
+		return values
+	}
+	for drift, column := range map[Drift]string{
+		WeightConvertedTwice: "weight_kg",
+		DeliveryDatesLost:    "delivered_at",
+		OneCarrier:           "carrier",
+	} {
+		for _, rate := range []float64{0, 0.3} {
+			plain := generate(t, Config{Seed: 13, FaultRate: rate}, 5000)
+			changed := 0
+			for i, record := range generate(t, Config{Seed: 13, FaultRate: rate, Drift: drift}, len(plain)) {
+				was := plain[i]
+				if (record.Fault == nil) != (was.Fault == nil) || record.Fault != nil && *record.Fault != *was.Fault {
+					t.Fatalf("%s record %d: fault %v, was %v", drift, i, record.Fault, was.Fault)
+				}
+				if record.Fault == nil {
+					if _, got := validator.Validate(record.JSON); got != nil {
+						t.Fatalf("%s record %d %s: %v", drift, i, record.JSON, got)
+					}
+				} else if record.Fault.Rule == contract.Malformed {
+					continue // cut short at a point that depends on the length
+				}
+				got, want := decode(record), decode(was)
+				if got[column] != want[column] {
+					changed++
+					switch drift {
+					case WeightConvertedTwice:
+						if w := max(math.Round(want[column].(float64)*4.5359237)/10, 0.1); got[column] != w {
+							t.Fatalf("record %d weighs %v, want %v", i, got[column], w)
+						}
+					case DeliveryDatesLost:
+						broken := record.Fault != nil && record.Fault.Column == "status"
+						if got[column] != nil || !broken && got["status"] != "delivered" {
+							t.Fatalf("record %d: %s, was %s", i, record.JSON, was.JSON)
+						}
+					case OneCarrier:
+						if got[column] != carriers[0] {
+							t.Fatalf("record %d went with %v", i, got[column])
+						}
+					}
+					got[column] = want[column]
+				}
+				if !maps.Equal(got, want) {
+					t.Fatalf("%s record %d: %s, was %s", drift, i, record.JSON, was.JSON)
+				}
+			}
+			if changed == 0 {
+				t.Errorf("%s at rate %g changed nothing", drift, rate)
+			}
+		}
+	}
+}
+
+func TestHalfTheDeliveryDatesAreLost(t *testing.T) {
+	delivered, lost := 0, 0
+	for _, record := range generate(t, Config{Seed: 17, Drift: DeliveryDatesLost}, 20000) {
+		var s struct {
+			Status    string     `json:"status"`
+			Delivered *time.Time `json:"delivered_at"`
+		}
+		if err := json.Unmarshal(record.JSON, &s); err != nil {
+			t.Fatal(err)
+		}
+		if s.Status == "delivered" {
+			delivered++
+			if s.Delivered == nil {
+				lost++
+			}
+		}
+	}
+	// Five standard deviations of an even split.
+	if math.Abs(float64(lost)-float64(delivered)/2) > 5*math.Sqrt(float64(delivered)/4) {
+		t.Errorf("%d of %d delivery dates lost, want about half", lost, delivered)
 	}
 }
 

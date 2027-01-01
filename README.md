@@ -23,8 +23,12 @@ login yet, so keep it on your own machine.
   10% of the records were quarantined.
 - **Comparison.** Two branches are compared by rows and columns with DuckDB.
   The rows of files that both branches share are not read.
+- **Drift checks.** Data can satisfy its contract and still be wrong, such as
+  weights converted twice. The rows a branch adds are checked against all
+  earlier ones for more empty values, fewer or more different values, and a
+  shifted spread of numbers.
 
-Still to come: drift checks, promotion between branches, and tracing a bad
+Still to come: promotion between branches, and tracing a bad
 result back to the deployment that caused it.
 
 ## Try it
@@ -49,6 +53,12 @@ curl -X POST $api/products/parcels/branches/dev/loads -d '{"records":100000,"fau
 curl $api/loads
 curl $api/loads/1/quarantine
 curl "$api/products/parcels/diff?from=main&to=dev"
+
+# Drift needs earlier data to compare with.
+curl -X POST $api/products/parcels/branches -d '{"name":"next","from":"dev"}'
+curl -X POST $api/products/parcels/branches/next/loads \
+  -d '{"records":100000,"seed":2,"drift":"weight_converted_twice"}'
+curl "$api/products/parcels/drift?from=dev&to=next"
 ```
 
 ## How it is built
@@ -61,7 +71,7 @@ curl "$api/products/parcels/diff?from=main&to=dev"
   fixed number of workers. The same input gives the same files however many
   workers there are.
 - `internal/table` and `internal/quarantine` write Parquet files, and
-  `internal/diff` compares them.
+  `internal/diff` compares them and checks for drift.
 - `internal/api` and `internal/ui` are the HTTP API and the web console.
 
 ## Tests

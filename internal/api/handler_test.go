@@ -254,6 +254,7 @@ func TestStartLoadInput(t *testing.T) {
 		`{"records":1}`:                              "sample load: 1 records, seed 1, fault rate 0",
 		`{"records":5,"seed":0,"fault_rate":1}`:      "sample load: 5 records, seed 0, fault rate 1",
 		`{"records":200,"seed":7,"fault_rate":0.05}`: "sample load: 200 records, seed 7, fault rate 0.05",
+		`{"records":2,"drift":"one_carrier"}`:        "sample load: 2 records, seed 1, fault rate 0, drift one_carrier",
 	} {
 		l := &fakeLoader{}
 		if rec := startLoad(l, body); rec.Code != http.StatusAccepted {
@@ -266,7 +267,7 @@ func TestStartLoadInput(t *testing.T) {
 	for _, body := range []string{
 		``, `{}`, `{"records":0}`, `{"records":-1}`, `{"records":10000001}`, `{"records":1.5}`,
 		`{"records":"10"}`, `{"records":1,"seed":-1}`, `{"records":1,"fault_rate":-0.1}`,
-		`{"records":1,"fault_rate":1.01}`, `{"records":1,"pad":"` + strings.Repeat("a", maxBodyBytes) + `"}`,
+		`{"records":1,"fault_rate":1.01}`, `{"records":1,"drift":"typo"}`, `{"records":1,"pad":"` + strings.Repeat("a", maxBodyBytes) + `"}`,
 	} {
 		l := &fakeLoader{}
 		rec := startLoad(l, body)
@@ -477,7 +478,13 @@ func TestPutContractSwapsRunningLoads(t *testing.T) {
 type fakeDiffer struct {
 	compared [][]catalog.Object
 	result   diff.Result
+	drift    diff.DriftResult
 	err      error
+}
+
+func (f *fakeDiffer) Drift(_ context.Context, before, after []catalog.Object) (diff.DriftResult, error) {
+	f.compared = append(f.compared, before, after)
+	return f.drift, f.err
 }
 
 func (f *fakeDiffer) Compare(_ context.Context, before, after []catalog.Object) (diff.Result, error) {
@@ -500,6 +507,21 @@ func TestCompareBranches(t *testing.T) {
 	}
 }
 
+func TestCheckDrift(t *testing.T) {
+	d := &fakeDiffer{drift: diff.DriftResult{RowsBefore: 9, RowsNew: 7, Columns: []diff.ColumnDrift{}, Unmatched: []diff.UnmatchedType{}}}
+	h := Handler(&fakeCatalog{heads: map[string]int64{"uat": 3, "dev": 5}}, &fakeLoader{}, &fakeQuarantine{}, d)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/products/p/drift?from=uat&to=dev", nil))
+	want := `{"from":{"branch":"uat","commit_id":3},"to":{"branch":"dev","commit_id":5},` +
+		`"rows_before":9,"rows_new":7,"columns":[],"unmatched":[]}`
+	if got := strings.TrimSpace(rec.Body.String()); rec.Code != 200 || got != want {
+		t.Fatalf("got %d %s, want %s", rec.Code, got, want)
+	}
+	if len(d.compared) != 2 || d.compared[0][0].Hash != "3" || d.compared[1][0].Hash != "5" {
+		t.Fatalf("compared %v, want the files of commit 3 and then those of 5", d.compared)
+	}
+}
+
 func TestCompareBranchesErrors(t *testing.T) {
 	secret := errors.New("open /secret/path")
 	for _, tt := range []struct {
@@ -513,17 +535,19 @@ func TestCompareBranchesErrors(t *testing.T) {
 		{"unknown to", "from=dev&to=x", nil, 404},
 		{"comparison fails", "from=dev&to=dev", secret, 500},
 	} {
-		t.Run(tt.name, func(t *testing.T) {
-			d := &fakeDiffer{err: tt.err}
-			h := Handler(&fakeCatalog{heads: map[string]int64{"dev": 5}}, &fakeLoader{}, &fakeQuarantine{}, d)
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/products/p/diff?"+tt.query, nil))
-			if rec.Code != tt.want || strings.Contains(rec.Body.String(), "secret") {
-				t.Fatalf("got %d %s, want %d without the cause", rec.Code, rec.Body, tt.want)
-			}
-			if tt.want == 404 && !strings.Contains(rec.Body.String(), `\"x\"`) {
-				t.Errorf("%s does not name the missing branch", rec.Body)
-			}
-		})
+		for _, route := range []string{"diff", "drift"} {
+			t.Run(route+": "+tt.name, func(t *testing.T) {
+				d := &fakeDiffer{err: tt.err}
+				h := Handler(&fakeCatalog{heads: map[string]int64{"dev": 5}}, &fakeLoader{}, &fakeQuarantine{}, d)
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/products/p/"+route+"?"+tt.query, nil))
+				if rec.Code != tt.want || strings.Contains(rec.Body.String(), "secret") {
+					t.Fatalf("got %d %s, want %d without the cause", rec.Code, rec.Body, tt.want)
+				}
+				if tt.want == 404 && !strings.Contains(rec.Body.String(), `\"x\"`) {
+					t.Errorf("%s does not name the missing branch", rec.Body)
+				}
+			})
+		}
 	}
 }

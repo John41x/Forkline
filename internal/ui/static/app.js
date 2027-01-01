@@ -314,12 +314,22 @@ function labelled(text, control) {
   return label;
 }
 
+// Changes that no single record shows, for trying the drift check.
+const DRIFTS = [
+  ["", "none"],
+  ["weight_converted_twice", "weights converted from pounds twice"],
+  ["delivery_dates_lost", "half of the delivery dates missing"],
+  ["one_carrier", "one carrier only"],
+];
+
 function newLoadForm(product) {
   const branch = el("select");
   const records = numberInput(100000, 1, 10000000);
   // Larger seeds would be rounded on their way into JSON.
   const seed = numberInput(1, 0, Number.MAX_SAFE_INTEGER);
   const percent = numberInput(5, 0, 100, "any");
+  const drift = el("select");
+  drift.append(...DRIFTS.map(([value, text]) => new Option(text, value)));
   const button = el("button", "Start load");
   const message = el("p", undefined, "error");
   message.setAttribute("role", "alert");
@@ -330,6 +340,7 @@ function newLoadForm(product) {
     labelled("Records", records),
     labelled("Seed", seed),
     labelled("Records with faults (%)", percent),
+    labelled("Drift", drift),
     button,
   );
   form.addEventListener("submit", async (event) => {
@@ -342,6 +353,7 @@ function newLoadForm(product) {
         records: Number(records.value),
         seed: Number(seed.value),
         fault_rate: Number(percent.value) / 100,
+        drift: drift.value,
       });
       await poll();
     } catch (err) {
@@ -407,32 +419,101 @@ function comparisonView(result) {
   return view;
 }
 
+const DRIFT_TEXT = {
+  nulls: "empty values",
+  distinct: "number of different values",
+  distribution: "spread of values",
+};
+
+const decimal = (n, digits = 1) => n.toLocaleString(undefined, { maximumFractionDigits: digits });
+const percentage = (share) => `${decimal(100 * share)}%`;
+
+// What one column looks like on one side, one fact per line.
+function statsCell(column, stats) {
+  const cell = el("td");
+  const line = (text) => cell.append(el("div", text));
+  line(`Empty: ${stats.rows ? percentage(stats.nulls / stats.rows) : "no rows"}`);
+  if (column.sample_rows) line(`Different values: ${decimal(stats.distinct)}`);
+  // Whole numbers stay text, as large ones would be rounded.
+  const shown = (text) => (column.type === "int64" ? text : decimal(Number(text), 3));
+  if (stats.quantiles.length) line(`5% / middle / 95%: ${stats.quantiles.map(shown).join(" / ")}`);
+  if (stats.true_share !== null) line(`True: ${percentage(stats.true_share)}`);
+  return cell;
+}
+
+function driftView(result) {
+  const view = el("div", undefined, "history");
+  const { from, to, columns, unmatched } = result;
+  if (result.rows_new === 0) {
+    view.append(el("p", `${to.branch} has no files that ${from.branch} lacks, so there is nothing to check.`));
+    return view;
+  }
+  if (result.rows_before === 0) {
+    view.append(el("p", `${from.branch} has no rows, so there is nothing to compare the new data with.`));
+    return view;
+  }
+  view.append(el("p", `${count(result.rows_new)} new rows in ${to.branch} (commit ${to.commit_id}) ` +
+    `checked against all ${count(result.rows_before)} rows of ${from.branch} (commit ${from.commit_id}).`));
+  const drifted = columns.filter((column) => column.drift.length > 0);
+  view.append(drifted.length === 0 ? el("p", "No drift found.", "ok")
+    : el("p", `Drift in ${drifted.map((column) => column.name).join(", ")}.`, "error"));
+  if (unmatched.length > 0) {
+    view.append(el("p", `Not checked, as only one side has them: ${unmatched
+      .map(({ name, type, new: isNew }) => `${name} (${type}, ${isNew ? "new" : "old"} data)`).join(", ")}.`));
+  }
+  if (columns.length === 0) return view;
+  const list = table(["Column", "Before", "New data", "Result"]);
+  // Drifted columns first. Sorting keeps the order by name otherwise.
+  for (const column of columns.toSorted((a, b) => (b.drift.length > 0) - (a.drift.length > 0))) {
+    const outcome = el("td");
+    for (const kind of column.drift) outcome.append(el("div", `Changed: ${DRIFT_TEXT[kind] ?? kind}`, "error"));
+    if (column.drift.length === 0) outcome.append("same");
+    if (column.gap !== null) outcome.append(el("div", `Largest gap: ${percentage(column.gap)}`));
+    if (column.sample_rows) outcome.append(el("div", `Different values per ${count(column.sample_rows)} rows`));
+    list.tBodies[0].insertRow().append(
+      el("td", column.name, "branch-name"),
+      statsCell(column, column.before),
+      statsCell(column, column.new),
+      outcome,
+    );
+  }
+  const scroll = el("div", undefined, "scroll");
+  scroll.tabIndex = 0;
+  scroll.setAttribute("role", "group");
+  scroll.setAttribute("aria-label", "Drift by column");
+  scroll.append(list);
+  view.append(scroll);
+  return view;
+}
+
 function newCompareForm(product) {
   const before = el("select");
   const after = el("select");
-  const button = el("button", "Compare");
+  const button = el("button", "Compare rows");
+  const driftButton = el("button", "Check for drift");
   const message = el("p");
   message.setAttribute("role", "status");
   const output = el("div");
 
   const form = el("form", undefined, "field");
-  form.append(labelled("Before", before), labelled("After", after), button);
+  form.append(labelled("Before", before), labelled("After", after), button, driftButton);
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
+    const [route, show] = event.submitter === driftButton ? ["drift", driftView] : ["diff", comparisonView];
     // Disabled until the answer is here, so answers cannot arrive out of order.
-    button.disabled = true;
+    button.disabled = driftButton.disabled = true;
     message.className = "";
     message.textContent = "Comparing";
     output.replaceChildren();
     try {
       const query = new URLSearchParams({ from: before.value, to: after.value });
-      output.append(comparisonView(await request(`/v1/products/${encodeURIComponent(product)}/diff?${query}`)));
+      output.append(show(await request(`/v1/products/${encodeURIComponent(product)}/${route}?${query}`)));
       message.textContent = "";
     } catch (err) {
       message.className = "error";
       message.textContent = err.message;
     } finally {
-      button.disabled = false;
+      button.disabled = driftButton.disabled = false;
     }
   });
 

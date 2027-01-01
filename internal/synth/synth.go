@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"strconv"
@@ -26,11 +27,26 @@ var (
 	firstShipment = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 )
 
-// Each stream has its own constant, so that drawing faults never moves the data.
+// Each stream has its own constant, so that drawing faults or drift never moves the data.
 const (
 	dataStream  = 0x64617461
 	faultStream = 0x6661756c74
+	driftStream = 0x6472696674
 )
+
+// Drift is a change that no single record shows, as every value still satisfies the contract.
+type Drift string
+
+const (
+	// WeightConvertedTwice takes kilograms for pounds and converts them again.
+	WeightConvertedTwice Drift = "weight_converted_twice"
+	// DeliveryDatesLost leaves about half of the delivered shipments without delivered_at.
+	DeliveryDatesLost Drift = "delivery_dates_lost"
+	// OneCarrier gives every shipment the first carrier.
+	OneCarrier Drift = "one_carrier"
+)
+
+var drifts = []Drift{WeightConvertedTwice, DeliveryDatesLost, OneCarrier}
 
 // Contract returns the contract that every fault-free shipment satisfies.
 func Contract() contract.Contract {
@@ -58,6 +74,7 @@ type Config struct {
 	Seed      uint64
 	FaultRate float64         // share of records given one fault, 0 to 1
 	Faults    []contract.Rule // which faults to inject, equally likely; empty means all seven
+	Drift     Drift           // how the data as a whole changes; empty means not at all
 }
 
 // Record is one generated record.
@@ -68,13 +85,14 @@ type Record struct {
 
 // Generator makes records, and is meant for a single goroutine.
 type Generator struct {
-	data, fault *rand.Rand
-	rate        float64
-	faults      []contract.Rule
-	columns     []contract.Column
-	targets     map[contract.Rule][]int // the columns each rule can break
-	count       uint64
-	clock       time.Time
+	data, fault, drifting *rand.Rand
+	drift                 Drift
+	rate                  float64
+	faults                []contract.Rule
+	columns               []contract.Column
+	targets               map[contract.Rule][]int // the columns each rule can break
+	count                 uint64
+	clock                 time.Time
 }
 
 // New checks the config and returns a generator at its first record.
@@ -91,14 +109,19 @@ func New(cfg Config) (*Generator, error) {
 			return nil, errors.New("new generator: rule " + string(rule) + " appears twice")
 		}
 	}
+	if cfg.Drift != "" && !slices.Contains(drifts, cfg.Drift) {
+		return nil, fmt.Errorf("new generator: unknown drift %q", cfg.Drift)
+	}
 	g := &Generator{
-		data:    rand.New(rand.NewPCG(cfg.Seed, dataStream)),
-		fault:   rand.New(rand.NewPCG(cfg.Seed, faultStream)),
-		rate:    cfg.FaultRate,
-		faults:  slices.Clone(cfg.Faults),
-		columns: Contract().Columns,
-		targets: map[contract.Rule][]int{},
-		clock:   firstShipment,
+		data:     rand.New(rand.NewPCG(cfg.Seed, dataStream)),
+		fault:    rand.New(rand.NewPCG(cfg.Seed, faultStream)),
+		drifting: rand.New(rand.NewPCG(cfg.Seed, driftStream)),
+		drift:    cfg.Drift,
+		rate:     cfg.FaultRate,
+		faults:   slices.Clone(cfg.Faults),
+		columns:  Contract().Columns,
+		targets:  map[contract.Rule][]int{},
+		clock:    firstShipment,
 	}
 	if len(g.faults) == 0 {
 		g.faults = rules
@@ -132,6 +155,7 @@ type shipment struct {
 // Next returns the next record. There is no last one.
 func (g *Generator) Next() Record {
 	s := g.shipment()
+	g.applyDrift(&s)
 	var fault *contract.Violation
 	column := -1
 	// Float64 is below 1, so a rate of 1 breaks every record and 0 breaks none.
@@ -195,6 +219,21 @@ func (g *Generator) shipment() shipment {
 		s.delivered = s.shipped.Add(transit)
 	}
 	return s
+}
+
+// applyDrift changes the values after they are drawn, so that the data stream stays in step.
+func (g *Generator) applyDrift(s *shipment) {
+	switch g.drift {
+	case WeightConvertedTwice:
+		// The lightest weights would round to zero, which the contract rejects.
+		s.weight = max(math.Round(s.weight*0.45359237*10)/10, 0.1)
+	case DeliveryDatesLost:
+		if !s.delivered.IsZero() && g.drifting.IntN(2) == 0 {
+			s.delivered = time.Time{}
+		}
+	case OneCarrier:
+		s.carrier = carriers[0]
+	}
 }
 
 func (s *shipment) appendValue(b []byte, column string) []byte {

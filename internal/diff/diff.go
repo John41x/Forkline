@@ -83,12 +83,11 @@ func (e *Engine) Compare(ctx context.Context, before, after []catalog.Object) (R
 		return result, nil
 	}
 
-	select {
-	case e.slot <- struct{}{}:
-		defer func() { <-e.slot }()
-	case <-ctx.Done():
-		return Result{}, fmt.Errorf("wait for another comparison: %w", ctx.Err())
+	release, err := e.acquire(ctx)
+	if err != nil {
+		return Result{}, err
 	}
+	defer release()
 	if err := e.compare(ctx, shared, removed, added, &result); err != nil {
 		// DuckDB reports an interrupted query in its own words.
 		if ctx.Err() != nil {
@@ -97,6 +96,16 @@ func (e *Engine) Compare(ctx context.Context, before, after []catalog.Object) (R
 		return Result{}, fmt.Errorf("compare versions: %w", err)
 	}
 	return result, nil
+}
+
+// acquire waits for the only slot and returns what frees it.
+func (e *Engine) acquire(ctx context.Context) (func(), error) {
+	select {
+	case e.slot <- struct{}{}:
+		return func() { <-e.slot }, nil
+	case <-ctx.Done():
+		return nil, fmt.Errorf("wait for another comparison: %w", ctx.Err())
+	}
 }
 
 func (e *Engine) compare(ctx context.Context, shared, removed, added []catalog.Object, result *Result) error {
