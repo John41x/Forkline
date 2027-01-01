@@ -67,7 +67,7 @@ curl "$api/products/parcels/drift?from=dev&to=next"
 curl -X POST $api/products/parcels/branches -d '{"name":"uat"}'
 curl "$api/products/parcels/promotion-plan?source=dev"
 curl -X POST $api/products/parcels/promotions \
-  -d '{"source":"dev","source_commit":3,"target_commit":5}'
+  -d '{"source":"dev","source_commit":2,"target_commit":4}'
 ```
 
 ## How it is built
