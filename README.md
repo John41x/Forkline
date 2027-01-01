@@ -27,9 +27,12 @@ login yet, so keep it on your own machine.
   weights converted twice. The rows a branch adds are checked against all
   earlier ones for more empty values, fewer or more different values, and a
   shifted spread of numbers.
+- **Promotion.** Data goes from `dev` to `uat` to `prod`, one stage at a time.
+  Before each step Forkline looks for data that would be lost, breaches,
+  changed columns and drift. A failed check blocks the step unless someone
+  gives a reason, which is kept. Lost data always blocks it.
 
-Still to come: promotion between branches, and tracing a bad
-result back to the deployment that caused it.
+Still to come: tracing a bad result back to the deployment that caused it.
 
 ## Try it
 
@@ -59,6 +62,12 @@ curl -X POST $api/products/parcels/branches -d '{"name":"next","from":"dev"}'
 curl -X POST $api/products/parcels/branches/next/loads \
   -d '{"records":100000,"seed":2,"drift":"weight_converted_twice"}'
 curl "$api/products/parcels/drift?from=dev&to=next"
+
+# What would promoting dev to uat do? Use the two commit numbers it returns.
+curl -X POST $api/products/parcels/branches -d '{"name":"uat"}'
+curl "$api/products/parcels/promotion-plan?source=dev"
+curl -X POST $api/products/parcels/promotions \
+  -d '{"source":"dev","source_commit":3,"target_commit":5}'
 ```
 
 ## How it is built
@@ -72,6 +81,7 @@ curl "$api/products/parcels/drift?from=dev&to=next"
   workers there are.
 - `internal/table` and `internal/quarantine` write Parquet files, and
   `internal/diff` compares them and checks for drift.
+- `internal/promote` decides whether data may move to the next stage.
 - `internal/api` and `internal/ui` are the HTTP API and the web console.
 
 ## Tests

@@ -42,6 +42,7 @@ const branchForms = new Map();
 const contractForms = new Map();
 const loadForms = new Map();
 const compareForms = new Map();
+const promoteForms = new Map();
 // Quarantine details by load. A finished load does not change, so each is fetched once.
 const quarantines = new Map();
 let rendered = "";
@@ -462,7 +463,7 @@ function driftView(result) {
       .map(({ name, type, new: isNew }) => `${name} (${type}, ${isNew ? "new" : "old"} data)`).join(", ")}.`));
   }
   if (columns.length === 0) return view;
-  const list = table(["Column", "Before", "New data", "Result"]);
+  const list = table(["Column", "Result", "Before", "New data"]);
   // Drifted columns first. Sorting keeps the order by name otherwise.
   for (const column of columns.toSorted((a, b) => (b.drift.length > 0) - (a.drift.length > 0))) {
     const outcome = el("td");
@@ -472,9 +473,9 @@ function driftView(result) {
     if (column.sample_rows) outcome.append(el("div", `Different values per ${count(column.sample_rows)} rows`));
     list.tBodies[0].insertRow().append(
       el("td", column.name, "branch-name"),
+      outcome,
       statsCell(column, column.before),
       statsCell(column, column.new),
-      outcome,
     );
   }
   const scroll = el("div", undefined, "scroll");
@@ -534,6 +535,165 @@ function compareForm(product) {
     form.untouched = false;
   }
   return form.view;
+}
+
+const STAGES = ["dev", "uat", "prod"]; // Matches the server.
+
+const CHECKS = {
+  history: "Nothing in the target is lost",
+  breaches: "No load with a breach",
+  columns: "Columns kept",
+  drift: "No drift",
+};
+
+function checksTable(checks) {
+  const list = table(["Check", "Result", "Details"]);
+  for (const check of checks) {
+    const details = el("td");
+    details.append(...check.details.map((text) => el("div", text)));
+    list.tBodies[0].insertRow().append(
+      el("td", CHECKS[check.name] ?? check.name),
+      el("td", check.status, check.status === "failed" ? "error" : ""),
+      details,
+    );
+  }
+  return list;
+}
+
+function promotionsView(promotions) {
+  const view = el("div");
+  if (promotions.length === 0) return view;
+  view.append(el("h4", "Past promotions"));
+  const list = table(["When", "Move", "Commits", "Went ahead because"]);
+  for (const promotion of promotions) {
+    const why = el("td", promotion.reason || "all checks passed or had nothing to compare", "commit-message");
+    const failed = promotion.checks.filter((check) => check.status === "failed");
+    if (failed.length > 0) why.append(el("div", `Overruled: ${failed.map((check) => check.name).join(", ")}`, "error"));
+    list.tBodies[0].insertRow().append(
+      el("td", new Date(promotion.created_at).toLocaleString()),
+      el("td", `${promotion.source} to ${promotion.target}`),
+      el("td", `${promotion.from_commit} to ${promotion.to_commit}`),
+      why,
+    );
+  }
+  view.append(list);
+  return view;
+}
+
+function newPromoteForm(product) {
+  const path = `/v1/products/${encodeURIComponent(product)}`;
+  const source = el("select");
+  const button = el("button", "Check");
+  const message = el("p");
+  message.setAttribute("role", "status");
+  const say = (words, className = "") => {
+    message.textContent = words;
+    message.className = className;
+  };
+  const output = el("div");
+  const past = el("div");
+  const hint = el("p", "Data goes from dev to uat to prod. Create branches with these names to promote.");
+  const form = el("form", undefined, "field");
+  form.append(labelled("Promote from", source), button);
+  const view = el("details", undefined, "panel");
+  view.append(el("summary", "Promote"), hint, form, message, output, past);
+
+  const loadPast = async () => {
+    try {
+      past.replaceChildren(promotionsView((await request(`${path}/promotions`)).promotions));
+    } catch (err) {
+      past.replaceChildren(el("p", `Could not load past promotions: ${err.message}`, "error"));
+    }
+  };
+  view.addEventListener("toggle", () => {
+    if (view.open) loadPast();
+  });
+
+  // Sends the commits that were shown, so the server refuses if either branch has moved since.
+  const promoteForm = (plan) => {
+    const failed = plan.checks.filter((check) => check.status === "failed");
+    if (failed.some((check) => check.required)) {
+      return el("p", `This cannot be promoted: ${plan.target} would lose data.`, "error");
+    }
+    const reason = el("input");
+    reason.required = true;
+    reason.maxLength = 500;
+    reason.autocomplete = "off";
+    const go = el("button", failed.length ? "Promote anyway" : `Promote to ${plan.target}`);
+    const confirm = el("form", undefined, "field");
+    if (failed.length) confirm.append(labelled("Reason to go ahead", reason));
+    confirm.append(go);
+    confirm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      go.disabled = button.disabled = true;
+      say("Checking again and promoting");
+      try {
+        const done = await postJSON(`${path}/promotions`, {
+          source: plan.source,
+          source_commit: plan.source_commit,
+          target_commit: plan.target_commit,
+          reason: failed.length ? reason.value : "",
+        });
+        output.replaceChildren();
+        say(`${done.target} is now at commit ${done.to_commit}.`, "ok");
+        await Promise.all([loadPast(), refresh()]);
+      } catch (err) {
+        say(err.message, "error");
+      } finally {
+        go.disabled = button.disabled = false;
+      }
+    });
+    return confirm;
+  };
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    button.disabled = true;
+    say("Checking");
+    output.replaceChildren();
+    try {
+      const plan = await request(`${path}/promotion-plan?${new URLSearchParams({ source: source.value })}`);
+      say("");
+      if (plan.up_to_date) {
+        output.append(el("p", `${plan.target} already has everything in ${plan.source}.`));
+        return;
+      }
+      const list = el("ul", undefined, "rows");
+      for (const commit of plan.commits) list.append(el("li", `${commit.id}: ${commit.message}`));
+      const plain = el("div", undefined, "history");
+      plain.append(
+        el("p", `${plan.source} (commit ${plan.source_commit}) to ${plan.target} (commit ${plan.target_commit}): ` +
+          `new rows: ${count(plan.rows_added)}, new files: ${count(plan.files_added)}.`),
+        checksTable(plan.checks),
+        el("h4", plan.commit_count > plan.commits.length
+          ? `Newest ${plan.commits.length} of ${count(plan.commit_count)} commits` : "Commits"),
+        list,
+        promoteForm(plan),
+      );
+      output.append(plain);
+    } catch (err) {
+      say(err.message, "error");
+    } finally {
+      button.disabled = false;
+    }
+  });
+  // A plan for another branch must not stay beside the new choice.
+  source.addEventListener("change", () => {
+    output.replaceChildren();
+    say("");
+  });
+  return { view, source, form, hint };
+}
+
+function promoteForm(product) {
+  if (!promoteForms.has(product.name)) promoteForms.set(product.name, newPromoteForm(product.name));
+  const { view, source, form, hint } = promoteForms.get(product.name);
+  const names = product.branches.map((b) => b.name);
+  const sources = STAGES.slice(0, -1).filter((stage, i) => names.includes(stage) && names.includes(STAGES[i + 1]));
+  setBranches(source, sources);
+  form.hidden = sources.length === 0;
+  hint.hidden = sources.length > 0;
+  return view;
 }
 
 function newRows(load) {
@@ -721,7 +881,7 @@ function renderProducts() {
       branchForm(product),
       contractForm(product),
     );
-    if (product.branches.length) section.append(loadForm(product), compareForm(product));
+    if (product.branches.length) section.append(loadForm(product), compareForm(product), promoteForm(product));
     return section;
   }));
 }

@@ -18,6 +18,7 @@ import (
 	"github.com/John41x/Forkline/internal/contract"
 	"github.com/John41x/Forkline/internal/diff"
 	"github.com/John41x/Forkline/internal/ingest"
+	"github.com/John41x/Forkline/internal/promote"
 	"github.com/John41x/Forkline/internal/quarantine"
 	"github.com/John41x/Forkline/internal/synth"
 )
@@ -193,6 +194,9 @@ func TestRoutes(t *testing.T) {
 		{"quarantine of an unknown load", "GET", "/v1/loads/9/quarantine", "", catalog.ErrNotFound, 404},
 		{"quarantine of something not a number", "GET", "/v1/loads/first/quarantine", "", nil, 404},
 		{"quarantine without a database", "GET", "/v1/loads/1/quarantine", "", down, 500},
+		{"promotions", "GET", "/v1/products/shipments/promotions", "", nil, 200},
+		{"promotions of an unknown product", "GET", "/v1/products/nope/promotions", "", catalog.ErrNotFound, 404},
+		{"promotions without a database", "GET", "/v1/products/shipments/promotions", "", down, 500},
 		{"console", "GET", "/", "", nil, 200},
 		{"console icon", "GET", "/icon.svg", "", nil, 200},
 		{"unknown path", "GET", "/nope", "", nil, 404},
@@ -201,7 +205,7 @@ func TestRoutes(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			f := &fakeCatalog{err: tt.catalogErr}
 			rec := httptest.NewRecorder()
-			Handler(f, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{}).ServeHTTP(rec, httptest.NewRequest(tt.method, tt.path, strings.NewReader(tt.body)))
+			Handler(f, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{}).ServeHTTP(rec, httptest.NewRequest(tt.method, tt.path, strings.NewReader(tt.body)))
 			if rec.Code != tt.want {
 				t.Fatalf("status = %d, want %d", rec.Code, tt.want)
 			}
@@ -224,7 +228,7 @@ func TestCreateBranchSource(t *testing.T) {
 	} {
 		f := &fakeCatalog{}
 		rec := httptest.NewRecorder()
-		Handler(f, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{}).ServeHTTP(rec, httptest.NewRequest("POST", "/v1/products/shipments/branches", strings.NewReader(body)))
+		Handler(f, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{}).ServeHTTP(rec, httptest.NewRequest("POST", "/v1/products/shipments/branches", strings.NewReader(body)))
 		if len(f.created) != 1 || f.created[0] != want {
 			t.Errorf("%s created %q, want %q", body, f.created, want)
 		}
@@ -236,7 +240,7 @@ func TestRejectsCrossSitePosts(t *testing.T) {
 	req := httptest.NewRequest("POST", "/v1/products", strings.NewReader(`{"name":"shipments"}`))
 	req.Header.Set("Sec-Fetch-Site", "cross-site")
 	rec := httptest.NewRecorder()
-	Handler(f, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{}).ServeHTTP(rec, req)
+	Handler(f, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{}).ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden || len(f.created) != 0 {
 		t.Fatalf("status = %d, created = %v; want 403 and nothing created", rec.Code, f.created)
 	}
@@ -245,7 +249,7 @@ func TestRejectsCrossSitePosts(t *testing.T) {
 func startLoad(l *fakeLoader, body string) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest("POST", "/v1/products/shipments/branches/main/loads", strings.NewReader(body))
-	Handler(&fakeCatalog{}, l, &fakeQuarantine{}, &fakeDiffer{}).ServeHTTP(rec, req)
+	Handler(&fakeCatalog{}, l, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{}).ServeHTTP(rec, req)
 	return rec
 }
 
@@ -319,7 +323,7 @@ func TestPutContractInput(t *testing.T) {
 		f := &fakeCatalog{}
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest("PUT", "/v1/products/shipments/contract", strings.NewReader(tt.body))
-		Handler(f, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{}).ServeHTTP(rec, req)
+		Handler(f, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{}).ServeHTTP(rec, req)
 
 		var got struct{ Error string }
 		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
@@ -335,7 +339,7 @@ func TestPutContractInput(t *testing.T) {
 // The console offers the example as a starting point, so saving it unchanged must work.
 func TestExampleContractCanBeSaved(t *testing.T) {
 	f := &fakeCatalog{}
-	h := Handler(f, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{})
+	h := Handler(f, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{})
 	example := httptest.NewRecorder()
 	h.ServeHTTP(example, httptest.NewRequest("GET", "/v1/examples/shipment-contract", nil))
 	rec := httptest.NewRecorder()
@@ -348,7 +352,7 @@ func TestExampleContractCanBeSaved(t *testing.T) {
 func TestListLoadsError(t *testing.T) {
 	rec := httptest.NewRecorder()
 	l := &fakeLoader{err: errors.New("dial tcp 10.0.0.5: refused")}
-	Handler(&fakeCatalog{}, l, &fakeQuarantine{}, &fakeDiffer{}).ServeHTTP(rec, httptest.NewRequest("GET", "/v1/loads", nil))
+	Handler(&fakeCatalog{}, l, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{}).ServeHTTP(rec, httptest.NewRequest("GET", "/v1/loads", nil))
 	if rec.Code != http.StatusInternalServerError || strings.Contains(rec.Body.String(), "10.0.0.5") {
 		t.Fatalf("status = %d, body %s; want 500 without the cause", rec.Code, rec.Body)
 	}
@@ -363,7 +367,7 @@ type quarantineAnswer struct {
 func getQuarantine(t *testing.T, c *fakeCatalog, q *fakeQuarantine) quarantineAnswer {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	Handler(c, &fakeLoader{}, q, &fakeDiffer{}).ServeHTTP(rec, httptest.NewRequest("GET", "/v1/loads/1/quarantine", nil))
+	Handler(c, &fakeLoader{}, q, &fakeDiffer{}, &fakePromoter{}).ServeHTTP(rec, httptest.NewRequest("GET", "/v1/loads/1/quarantine", nil))
 	var got quarantineAnswer
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body %s", rec.Code, rec.Body)
@@ -438,7 +442,7 @@ func TestQuarantineReadError(t *testing.T) {
 		err:   errors.New("open /srv/data/a: permission denied"),
 	}
 	rec := httptest.NewRecorder()
-	Handler(c, &fakeLoader{}, q, &fakeDiffer{}).ServeHTTP(rec, httptest.NewRequest("GET", "/v1/loads/1/quarantine", nil))
+	Handler(c, &fakeLoader{}, q, &fakeDiffer{}, &fakePromoter{}).ServeHTTP(rec, httptest.NewRequest("GET", "/v1/loads/1/quarantine", nil))
 	if rec.Code != http.StatusInternalServerError || strings.Contains(rec.Body.String(), "/srv/data") {
 		t.Fatalf("status = %d, body %s; want 500 without the cause", rec.Code, rec.Body)
 	}
@@ -448,7 +452,7 @@ func TestPutContractSwapsRunningLoads(t *testing.T) {
 	put := func(l *fakeLoader) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest("PUT", "/v1/products/shipments/contract", strings.NewReader(goodContract))
-		Handler(&fakeCatalog{}, l, &fakeQuarantine{}, &fakeDiffer{}).ServeHTTP(rec, req)
+		Handler(&fakeCatalog{}, l, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{}).ServeHTTP(rec, req)
 		return rec
 	}
 
@@ -494,7 +498,7 @@ func (f *fakeDiffer) Compare(_ context.Context, before, after []catalog.Object) 
 
 func TestCompareBranches(t *testing.T) {
 	d := &fakeDiffer{result: diff.Result{RowsAdded: 7, Columns: []diff.ColumnChange{}, Removed: []diff.Row{}, Added: []diff.Row{}}}
-	h := Handler(&fakeCatalog{heads: map[string]int64{"uat": 3, "dev": 5}}, &fakeLoader{}, &fakeQuarantine{}, d)
+	h := Handler(&fakeCatalog{heads: map[string]int64{"uat": 3, "dev": 5}}, &fakeLoader{}, &fakeQuarantine{}, d, &fakePromoter{})
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/products/p/diff?from=uat&to=dev", nil))
 	want := `{"from":{"branch":"uat","commit_id":3},"to":{"branch":"dev","commit_id":5},` +
@@ -509,7 +513,7 @@ func TestCompareBranches(t *testing.T) {
 
 func TestCheckDrift(t *testing.T) {
 	d := &fakeDiffer{drift: diff.DriftResult{RowsBefore: 9, RowsNew: 7, Columns: []diff.ColumnDrift{}, Unmatched: []diff.UnmatchedType{}}}
-	h := Handler(&fakeCatalog{heads: map[string]int64{"uat": 3, "dev": 5}}, &fakeLoader{}, &fakeQuarantine{}, d)
+	h := Handler(&fakeCatalog{heads: map[string]int64{"uat": 3, "dev": 5}}, &fakeLoader{}, &fakeQuarantine{}, d, &fakePromoter{})
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/products/p/drift?from=uat&to=dev", nil))
 	want := `{"from":{"branch":"uat","commit_id":3},"to":{"branch":"dev","commit_id":5},` +
@@ -538,7 +542,7 @@ func TestCompareBranchesErrors(t *testing.T) {
 		for _, route := range []string{"diff", "drift"} {
 			t.Run(route+": "+tt.name, func(t *testing.T) {
 				d := &fakeDiffer{err: tt.err}
-				h := Handler(&fakeCatalog{heads: map[string]int64{"dev": 5}}, &fakeLoader{}, &fakeQuarantine{}, d)
+				h := Handler(&fakeCatalog{heads: map[string]int64{"dev": 5}}, &fakeLoader{}, &fakeQuarantine{}, d, &fakePromoter{})
 				rec := httptest.NewRecorder()
 				h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/products/p/"+route+"?"+tt.query, nil))
 				if rec.Code != tt.want || strings.Contains(rec.Body.String(), "secret") {
@@ -548,6 +552,83 @@ func TestCompareBranchesErrors(t *testing.T) {
 					t.Errorf("%s does not name the missing branch", rec.Body)
 				}
 			})
+		}
+	}
+}
+
+func (f *fakeCatalog) ListPromotions(context.Context, string, int) ([]catalog.Promotion, error) {
+	return []catalog.Promotion{}, f.err
+}
+
+type fakePromoter struct {
+	err   error
+	calls []string
+}
+
+func (f *fakePromoter) Plan(_ context.Context, product, source string) (promote.Plan, error) {
+	f.calls = append(f.calls, fmt.Sprint("plan ", product, " ", source))
+	return promote.Plan{Source: source}, f.err
+}
+
+func (f *fakePromoter) Promote(_ context.Context, product, source string, sourceCommit, targetCommit int64, reason string) (catalog.Promotion, error) {
+	f.calls = append(f.calls, fmt.Sprintf("promote %s %s %d over %d: %q", product, source, sourceCommit, targetCommit, reason))
+	return catalog.Promotion{ID: 1, Source: source}, f.err
+}
+
+func promotion(p *fakePromoter, method, path, body string) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	Handler(&fakeCatalog{}, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{}, p).ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(body)))
+	return rec
+}
+
+func TestPromotionInput(t *testing.T) {
+	p := &fakePromoter{}
+	if rec := promotion(p, "GET", "/v1/products/parcels/promotion-plan?source=dev", ""); rec.Code != 200 {
+		t.Errorf("plan: status = %d", rec.Code)
+	}
+	if rec := promotion(p, "POST", "/v1/products/parcels/promotions", `{"source":"uat","source_commit":7,"target_commit":3,"reason":" new carrier \n"}`); rec.Code != 201 {
+		t.Errorf("promote: status = %d", rec.Code)
+	}
+	if want := []string{"plan parcels dev", `promote parcels uat 7 over 3: "new carrier"`}; !slices.Equal(p.calls, want) {
+		t.Errorf("calls %q, want %q", p.calls, want)
+	}
+
+	// 500 characters are allowed, however many bytes they take.
+	body := func(reason string) string {
+		return `{"source":"dev","source_commit":7,"target_commit":3,"reason":"` + reason + `"}`
+	}
+	if rec := promotion(&fakePromoter{}, "POST", "/v1/products/p/promotions", body(strings.Repeat("é", 500))); rec.Code != 201 {
+		t.Errorf("500 characters: status = %d, want 201", rec.Code)
+	}
+	for _, bad := range []string{
+		``, `{}`, `{"source":"dev"}`, `{"source_commit":7,"target_commit":3}`, `{"source":"dev","source_commit":"7","target_commit":3}`,
+		body(strings.Repeat("a", 501)), body(`a\u0000b`),
+	} {
+		p := &fakePromoter{}
+		if rec := promotion(p, "POST", "/v1/products/p/promotions", bad); rec.Code != 400 || len(p.calls) != 0 {
+			t.Errorf("%.60s: status = %d with calls %v, want 400 and none", bad, rec.Code, p.calls)
+		}
+	}
+}
+
+func TestPromotionErrors(t *testing.T) {
+	for _, tt := range []struct {
+		err  error
+		want int
+		text string
+	}{
+		{fmt.Errorf("x: %w", promote.ErrStage), 400, "dev to uat to prod"},
+		{fmt.Errorf("x: %w", catalog.ErrNotFound), 404, "branches"},
+		{promote.ErrStale, 409, "check again"},
+		{&promote.BlockedError{Failed: []string{"breaches", "drift"}}, 409, "breaches, drift; give a reason"},
+		{&promote.BlockedError{Failed: []string{"history"}, Required: true}, 409, `history"`},
+		{errors.New("dial tcp 10.0.0.5: refused"), 500, "internal error"},
+	} {
+		for method, path := range map[string]string{"GET": "promotion-plan?source=dev", "POST": "promotions"} {
+			rec := promotion(&fakePromoter{err: tt.err}, method, "/v1/products/p/"+path, `{"source":"dev","source_commit":7,"target_commit":3}`)
+			if rec.Code != tt.want || !strings.Contains(rec.Body.String(), tt.text) || strings.Contains(rec.Body.String(), "10.0.0.5") {
+				t.Errorf("%s with %v: %d %s", method, tt.err, rec.Code, rec.Body)
+			}
 		}
 	}
 }

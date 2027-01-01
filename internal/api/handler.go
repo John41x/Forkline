@@ -19,6 +19,7 @@ import (
 	"github.com/John41x/Forkline/internal/contract"
 	"github.com/John41x/Forkline/internal/diff"
 	"github.com/John41x/Forkline/internal/ingest"
+	"github.com/John41x/Forkline/internal/promote"
 	"github.com/John41x/Forkline/internal/quarantine"
 	"github.com/John41x/Forkline/internal/synth"
 	"github.com/John41x/Forkline/internal/ui"
@@ -29,6 +30,9 @@ const (
 	historyLimit = 50
 	nameRule     = "name must be 1-63 lowercase letters, digits, hyphens or underscores, starting with a letter or digit"
 	maxRecords   = 10_000_000
+	maxReason    = 500 // characters
+	promoteRule  = "request body must be a JSON object with source (dev or uat), source_commit and target_commit " +
+		"(from the plan), and optionally reason (at most 500 characters)"
 	shownRecords = 50    // quarantined records in one answer
 	shownBytes   = 2_000 // of each record's text
 	loadRule     = "request body must be a JSON object with records (a whole number from 1 to 10,000,000), " +
@@ -50,6 +54,7 @@ type Catalog interface {
 	PutContract(ctx context.Context, product string, ct contract.Contract) (catalog.ContractVersion, error)
 	CurrentContract(ctx context.Context, product string) (catalog.ContractVersion, error)
 	GetLoad(ctx context.Context, id int64) (catalog.Load, []catalog.Object, error)
+	ListPromotions(ctx context.Context, product string, limit int) ([]catalog.Promotion, error)
 }
 
 // Loader runs the loads the API starts.
@@ -70,16 +75,23 @@ type Differ interface {
 	Drift(ctx context.Context, before, after []catalog.Object) (diff.DriftResult, error)
 }
 
+// Promoter moves data from one stage to the next.
+type Promoter interface {
+	Plan(ctx context.Context, product, source string) (promote.Plan, error)
+	Promote(ctx context.Context, product, source string, sourceCommit, targetCommit int64, reason string) (catalog.Promotion, error)
+}
+
 type handler struct {
 	catalog    Catalog
 	loader     Loader
 	quarantine Quarantine
 	differ     Differ
+	promoter   Promoter
 }
 
 // Handler returns the control plane's routes and web console.
-func Handler(c Catalog, l Loader, q Quarantine, d Differ) http.Handler {
-	h := handler{catalog: c, loader: l, quarantine: q, differ: d}
+func Handler(c Catalog, l Loader, q Quarantine, d Differ, p Promoter) http.Handler {
+	h := handler{catalog: c, loader: l, quarantine: q, differ: d, promoter: p}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
@@ -91,6 +103,9 @@ func Handler(c Catalog, l Loader, q Quarantine, d Differ) http.Handler {
 	mux.HandleFunc("GET /v1/products/{product}/branches/{branch}/commits", h.branchHistory)
 	mux.HandleFunc("GET /v1/products/{product}/diff", h.compareBranches)
 	mux.HandleFunc("GET /v1/products/{product}/drift", h.checkDrift)
+	mux.HandleFunc("GET /v1/products/{product}/promotion-plan", h.planPromotion)
+	mux.HandleFunc("GET /v1/products/{product}/promotions", h.listPromotions)
+	mux.HandleFunc("POST /v1/products/{product}/promotions", h.promote)
 	mux.HandleFunc("GET /v1/products/{product}/contract", h.currentContract)
 	mux.HandleFunc("PUT /v1/products/{product}/contract", h.putContract)
 	mux.HandleFunc("GET /v1/examples/shipment-contract", func(w http.ResponseWriter, _ *http.Request) {
@@ -269,6 +284,74 @@ func (h handler) checkDrift(w http.ResponseWriter, r *http.Request) {
 		To   comparedBranch `json:"to"`
 		diff.DriftResult
 	}{branches[0], branches[1], result})
+}
+
+// planPromotion says what promoting the branch "source" would do, and what speaks against it.
+func (h handler) planPromotion(w http.ResponseWriter, r *http.Request) {
+	plan, err := h.promoter.Plan(r.Context(), r.PathValue("product"), r.URL.Query().Get("source"))
+	if err != nil {
+		promotionError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, plan)
+}
+
+func (h handler) promote(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Source       string `json:"source"`
+		SourceCommit int64  `json:"source_commit"`
+		TargetCommit int64  `json:"target_commit"`
+		Reason       string `json:"reason"`
+	}
+	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes)).Decode(&body)
+	reason := strings.TrimSpace(body.Reason)
+	// Postgres text cannot hold U+0000.
+	if err != nil || body.Source == "" || body.SourceCommit < 1 || body.TargetCommit < 1 ||
+		utf8.RuneCountInString(reason) > maxReason || strings.Contains(reason, "\x00") {
+		writeError(w, http.StatusBadRequest, promoteRule)
+		return
+	}
+	done, err := h.promoter.Promote(r.Context(), r.PathValue("product"), body.Source, body.SourceCommit, body.TargetCommit, reason)
+	if err != nil {
+		promotionError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, done)
+}
+
+func promotionError(w http.ResponseWriter, r *http.Request, err error) {
+	var blocked *promote.BlockedError
+	switch {
+	case r.Context().Err() != nil:
+		// The client has gone, which also stops the checks.
+	case errors.Is(err, promote.ErrStage):
+		writeError(w, http.StatusBadRequest, "source must be dev or uat; data goes from dev to uat to prod")
+	case errors.Is(err, catalog.ErrNotFound):
+		writeError(w, http.StatusNotFound, "no product with that name, or it lacks one of the two branches")
+	case errors.Is(err, promote.ErrStale):
+		writeError(w, http.StatusConflict, "a branch has moved since this was checked; check again")
+	case errors.As(err, &blocked):
+		message := blocked.Error()
+		if !blocked.Required {
+			message += "; give a reason to promote anyway"
+		}
+		writeError(w, http.StatusConflict, message)
+	default:
+		internalError(w, r, err)
+	}
+}
+
+func (h handler) listPromotions(w http.ResponseWriter, r *http.Request) {
+	promotions, err := h.catalog.ListPromotions(r.Context(), r.PathValue("product"), historyLimit)
+	if errors.Is(err, catalog.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "no product with that name")
+		return
+	}
+	if err != nil {
+		internalError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"promotions": promotions})
 }
 
 func (h handler) currentContract(w http.ResponseWriter, r *http.Request) {
