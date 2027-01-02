@@ -93,9 +93,13 @@ func TestRunSwapsContracts(t *testing.T) {
 	t.Parallel()
 	contracts := []contract.Contract{
 		parsed(t, `{"columns":[{"name":"a","type":"int64"}]}`),
+		// The same rows, but any bad one is a breach.
+		parsed(t, `{"columns":[{"name":"a","type":"int64"}],"quarantine_limit":0}`),
 		// Adds a column.
 		parsed(t, `{"columns":[{"name":"a","type":"int64"},{"name":"b","type":"string","nullable":true}]}`),
 		parsed(t, `{"columns":[{"name":"a","type":"int64","max":20},{"name":"b","type":"string"}]}`),
+		// The same rows, but never a breach.
+		parsed(t, `{"columns":[{"name":"a","type":"int64","max":20},{"name":"b","type":"string"}],"quarantine_limit":1}`),
 	}
 	st, dir := openStore(t)
 	rapid.Check(t, func(rt *rapid.T) {
@@ -160,7 +164,7 @@ func TestRunSwapsContracts(t *testing.T) {
 			use.Valid += counts.Valid
 			use.Quarantined += counts.Quarantined
 			// Which violation is named has a test of its own.
-			if use.Breach == nil && tooMany(counts) {
+			if use.Breach == nil && tooMany(counts, contracts[k].BreachLimit()) {
 				use.Breach = &catalog.Breach{Batch: batch, FirstRecord: int64(first), Read: counts.Read, Quarantined: counts.Quarantined}
 			}
 		}
@@ -292,6 +296,39 @@ func TestRunReportsBreaches(t *testing.T) {
 	}
 }
 
+// The limit swaps with the contract: the same batch is fine before and a breach after.
+func TestRunSwapsQuarantineLimit(t *testing.T) {
+	t.Parallel()
+	limited := func(id int64, limit string) *Contract {
+		return compiled(t, id, parsed(t, `{"columns":[{"name":"a","type":"int64","min":0}],"quarantine_limit":`+limit+`}`))
+	}
+	loose, strict, none := limited(1, "0.5"), limited(2, "0.05"), limited(3, "0")
+	batch := slices.Concat(slices.Repeat([][]byte{[]byte(`{"a":-1}`)}, 5), slices.Repeat([][]byte{[]byte(`{"a":1}`)}, 15))
+	good := slices.Repeat([][]byte{[]byte(`{"a":1}`)}, 20)
+	// The last batch has nothing bad, which no limit makes a breach.
+	data := slices.Concat(batch, batch, batch, batch, good)
+
+	st, _ := openStore(t)
+	calls := 0
+	result, err := Run(context.Background(), &sliceSource{records: data},
+		inBatchOrder([]*Contract{loose, loose, strict, strict, none}, &calls), st, Config{BatchRecords: 20}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Contracts) != 3 {
+		t.Fatalf("uses %+v", result.Contracts)
+	}
+	want := &catalog.Breach{
+		Batch: 2, FirstRecord: 40, Read: 20, Quarantined: 5,
+		Violation: contract.Violation{Column: "a", Rule: contract.OutOfRange},
+	}
+	for i, breach := range []*catalog.Breach{nil, want, nil} {
+		if got := result.Contracts[i].Breach; !reflect.DeepEqual(got, breach) {
+			t.Errorf("use %d breached as %+v, want %+v", i, got, breach)
+		}
+	}
+}
+
 func TestRunNoBreachAtFivePercent(t *testing.T) {
 	t.Parallel()
 	st, _ := openStore(t)
@@ -316,21 +353,39 @@ func TestRunWithoutRecordsUsesNoContract(t *testing.T) {
 
 func TestTooMany(t *testing.T) {
 	t.Parallel()
+	const usual = contract.DefaultQuarantineLimit
 	for _, test := range []struct {
 		quarantined, read int64
+		limit             float64
 		want              bool
 	}{
-		{0, 0, false},
-		{1, 1, false},
-		{1, 5, false},
-		{5, 5, true},
-		{2000, 20_000, false},
-		{2200, 20_000, true},
-		{1000, 20_000, false},
+		{0, 0, usual, false},
+		{1, 1, usual, false},
+		{1, 5, usual, false},
+		{5, 5, usual, true},
+		{2000, 20_000, usual, false},
+		{2200, 20_000, usual, true},
+		{1000, 20_000, usual, false},
+		{1000, 20_000, 0.01, true},
+		{2200, 20_000, 0.5, false},
+		{12_000, 20_000, 0.5, true},
+		{0, 0, 0, false},
+		{1, 1, 0, true},
+		{1, 20_000, 0, true},
+		{1, 1, 1, false},
+		{20_000, 20_000, 1, false},
 	} {
-		got := tooMany(catalog.Counts{Read: test.read, Quarantined: test.quarantined, Valid: test.read - test.quarantined})
+		got := tooMany(catalog.Counts{Read: test.read, Quarantined: test.quarantined, Valid: test.read - test.quarantined}, test.limit)
 		if got != test.want {
-			t.Errorf("%d of %d: %v, want %v", test.quarantined, test.read, got, test.want)
+			t.Errorf("%d of %d at %g: %v, want %v", test.quarantined, test.read, test.limit, got, test.want)
+		}
+	}
+	// Rounding must not make a breach of a batch without a bad record, whatever its size.
+	for read := range int64(100_000) {
+		for _, limit := range []float64{0, 1e-300} {
+			if tooMany(catalog.Counts{Read: read, Valid: read}, limit) {
+				t.Fatalf("0 of %d at %g is a breach", read, limit)
+			}
 		}
 	}
 }

@@ -303,7 +303,7 @@ func TestValues(t *testing.T) {
 	} {
 		test.column.Name = "v"
 		record := `{"v":` + test.json + `}`
-		row, violations := validator(t, Contract{[]Column{test.column}}).Validate([]byte(record))
+		row, violations := validator(t, Contract{Columns: []Column{test.column}}).Validate([]byte(record))
 		var wantRow []any
 		var want []Violation
 		switch test.rule {
@@ -322,7 +322,7 @@ func TestValues(t *testing.T) {
 }
 
 func TestRecords(t *testing.T) {
-	v := validator(t, Contract{[]Column{
+	v := validator(t, Contract{Columns: []Column{
 		{Name: "b", Type: table.Int64},
 		{Name: "a", Type: table.Int64, Nullable: true},
 	}})
@@ -373,7 +373,7 @@ func TestRecords(t *testing.T) {
 }
 
 func TestValidatorKeepsItsOwnCopy(t *testing.T) {
-	c := Contract{[]Column{
+	c := Contract{Columns: []Column{
 		{Name: "n", Type: table.Int64, Min: number(1), Max: number(2)},
 		{Name: "s", Type: table.String, Allowed: []string{"x"}},
 	}}
@@ -408,7 +408,7 @@ func TestSharedValidator(t *testing.T) {
 }
 
 func shipments() Contract {
-	return Contract{[]Column{
+	return Contract{Columns: []Column{
 		{Name: "id", Type: table.Int64, Min: number(0)},
 		{Name: "order", Type: table.String},
 		{Name: "status", Type: table.String, Allowed: []string{"packed", "shipped", "delivered"}},

@@ -48,6 +48,12 @@ func TestParseRejects(t *testing.T) {
 		"allowed twice":     column(`{"name":"a","type":"string","allowed":["x","y","x"]}`),
 		"allowed null":      column(`{"name":"a","type":"string","allowed":[null]}`),
 		"allowed number":    column(`{"name":"a","type":"string","allowed":[1]}`),
+		"limit below 0":     `{"columns":[{"name":"a","type":"bool"}],"quarantine_limit":-0.01}`,
+		"limit above 1":     `{"columns":[{"name":"a","type":"bool"}],"quarantine_limit":1.01}`,
+		"infinite limit":    `{"columns":[{"name":"a","type":"bool"}],"quarantine_limit":1e999}`,
+		"limit as text":     `{"columns":[{"name":"a","type":"bool"}],"quarantine_limit":"0.1"}`,
+		"limit as bool":     `{"columns":[{"name":"a","type":"bool"}],"quarantine_limit":true}`,
+		"limit in column":   column(`{"name":"a","type":"bool","quarantine_limit":0.1}`),
 	} {
 		if c, err := Parse([]byte(data)); err == nil {
 			t.Errorf("%s: Parse(%s) = %+v", name, data, c)
@@ -57,14 +63,22 @@ func TestParseRejects(t *testing.T) {
 
 // What JSON cannot say can still be built in Go.
 func TestValidatorRejects(t *testing.T) {
+	limited := func(limit float64) Contract {
+		return Contract{Columns: []Column{{Name: "a", Type: table.Bool}}, QuarantineLimit: &limit}
+	}
 	for name, c := range map[string]Contract{
 		"no columns":        {},
-		"name not UTF-8":    {[]Column{{Name: "a\xff", Type: table.Bool}}},
-		"NaN bound":         {[]Column{{Name: "a", Type: table.Float64, Min: number(math.NaN())}}},
-		"infinite bound":    {[]Column{{Name: "a", Type: table.Float64, Max: number(math.Inf(1))}}},
-		"allowed not UTF-8": {[]Column{{Name: "a", Type: table.String, Allowed: []string{"\xff"}}}},
-		"empty allowed":     {[]Column{{Name: "a", Type: table.String, Allowed: []string{}}}},
-		"allowed on bool":   {[]Column{{Name: "a", Type: table.Bool, Allowed: []string{}}}},
+		"NaN limit":         limited(math.NaN()),
+		"infinite limit":    limited(math.Inf(1)),
+		"-infinite limit":   limited(math.Inf(-1)),
+		"limit below 0":     limited(-0.01),
+		"limit above 1":     limited(1.01),
+		"name not UTF-8":    {Columns: []Column{{Name: "a\xff", Type: table.Bool}}},
+		"NaN bound":         {Columns: []Column{{Name: "a", Type: table.Float64, Min: number(math.NaN())}}},
+		"infinite bound":    {Columns: []Column{{Name: "a", Type: table.Float64, Max: number(math.Inf(1))}}},
+		"allowed not UTF-8": {Columns: []Column{{Name: "a", Type: table.String, Allowed: []string{"\xff"}}}},
+		"empty allowed":     {Columns: []Column{{Name: "a", Type: table.String, Allowed: []string{}}}},
+		"allowed on bool":   {Columns: []Column{{Name: "a", Type: table.Bool, Allowed: []string{}}}},
 	} {
 		if _, err := c.Validator(); err == nil {
 			t.Errorf("%s: Validator succeeded", name)
@@ -87,6 +101,23 @@ func TestParseAccepts(t *testing.T) {
 	}
 	if got := c.TableColumns(); !reflect.DeepEqual(got, want) {
 		t.Errorf("TableColumns = %+v", got)
+	}
+}
+
+func TestParseQuarantineLimit(t *testing.T) {
+	for member, want := range map[string]float64{
+		``:                         DefaultQuarantineLimit,
+		`,"quarantine_limit":null`: DefaultQuarantineLimit,
+		`,"quarantine_limit":0`:    0,
+		`,"quarantine_limit":0.05`: 0.05,
+		`,"quarantine_limit":1`:    1,
+	} {
+		c, err := Parse([]byte(`{"columns":[{"name":"a","type":"bool"}]` + member + `}`))
+		if err != nil {
+			t.Errorf("%q: %v", member, err)
+		} else if got := c.BreachLimit(); got != want {
+			t.Errorf("%q: BreachLimit = %g, want %g", member, got, want)
+		}
 	}
 }
 
@@ -126,11 +157,22 @@ func drawColumn(t *rapid.T, name string) Column {
 	return c
 }
 
+// drawLimit draws no limit or a valid one, often the ends and the default.
+func drawLimit(t *rapid.T) *float64 {
+	if !rapid.Bool().Draw(t, "has limit") {
+		return nil
+	}
+	return new(rapid.OneOf(
+		rapid.SampledFrom([]float64{0, DefaultQuarantineLimit, 1}),
+		rapid.Float64Range(0, 1),
+	).Draw(t, "limit"))
+}
+
 var nameGenerator = rapid.StringN(1, 6, -1)
 
 func drawContract(t *rapid.T) Contract {
 	names := rapid.SliceOfNDistinct(nameGenerator, 1, 6, rapid.ID).Draw(t, "names")
-	var c Contract
+	c := Contract{QuarantineLimit: drawLimit(t)}
 	for _, name := range names {
 		c.Columns = append(c.Columns, drawColumn(t, name))
 	}

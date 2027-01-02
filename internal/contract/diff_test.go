@@ -21,12 +21,16 @@ func shuffled(t *rapid.T, c Contract) Contract {
 			columns[i].Allowed = rapid.Permutation(columns[i].Allowed).Draw(t, "allowed")
 		}
 	}
-	return Contract{columns}
+	c.Columns = columns
+	return c
 }
 
-// drawEdit removes, keeps or redraws each column and may add some.
+// drawEdit removes, keeps or redraws each column, may add some and may redraw the limit.
 func drawEdit(t *rapid.T, c Contract) Contract {
-	var edited Contract
+	edited := Contract{QuarantineLimit: c.QuarantineLimit}
+	if rapid.Bool().Draw(t, "new limit") {
+		edited.QuarantineLimit = drawLimit(t)
+	}
 	names := map[string]bool{}
 	for _, column := range c.Columns {
 		names[column.Name] = true
@@ -116,6 +120,10 @@ func TestDiff(t *testing.T) {
 		for _, change := range changes {
 			changed[change.Column] = true
 		}
+		// The limit is listed under the empty name, which no column has.
+		if a.BreachLimit() != b.BreachLimit() {
+			differ[""] = true
+		}
 		if !maps.Equal(changed, differ) {
 			t.Fatalf("changed columns %v, want %v (%v)", changed, differ, changes)
 		}
@@ -123,7 +131,7 @@ func TestDiff(t *testing.T) {
 }
 
 func TestDiffText(t *testing.T) {
-	before := Contract{[]Column{
+	before := Contract{Columns: []Column{
 		{Name: "gone", Type: table.Bool},
 		{Name: "n", Type: table.Int64, Max: number(1000000)},
 		{Name: "s", Type: table.String, Allowed: []string{"b", "a,<c>"}},
@@ -131,7 +139,7 @@ func TestDiffText(t *testing.T) {
 	}}
 	negative := 0.0
 	negative = -negative
-	after := Contract{[]Column{
+	after := Contract{Columns: []Column{
 		{Name: "zero", Type: table.Float64, Min: &negative},
 		{Name: "s", Type: table.String},
 		{Name: "n", Type: table.Float64, Nullable: true, Min: number(1.5)},
@@ -148,5 +156,32 @@ func TestDiffText(t *testing.T) {
 	}
 	if got := Diff(before, after); !slices.Equal(got, want) {
 		t.Errorf("Diff = %+v, want %+v", got, want)
+	}
+}
+
+func TestDiffQuarantineLimit(t *testing.T) {
+	limited := func(limit *float64) Contract {
+		return Contract{Columns: []Column{{Name: "a", Type: table.Bool}}, QuarantineLimit: limit}
+	}
+	negative := 0.0
+	negative = -negative
+	change := func(old, new string) []Change {
+		return []Change{{Kind: QuarantineLimitChanged, Old: old, New: new}}
+	}
+	for name, test := range map[string]struct {
+		before, after *float64
+		want          []Change
+	}{
+		"set":             {nil, number(0.05), change("0.1", "0.05")},
+		"default written": {nil, number(0.1), nil},
+		"default removed": {number(0.1), nil, nil},
+		"removed":         {number(0.05), nil, change("0.05", "0.1")},
+		"to zero":         {nil, number(0), change("0.1", "0")},
+		"negative zero":   {number(0), &negative, nil},
+		"to one":          {number(0), number(1), change("0", "1")},
+	} {
+		if got := Diff(limited(test.before), limited(test.after)); !slices.Equal(got, test.want) {
+			t.Errorf("%s: Diff = %+v, want %+v", name, got, test.want)
+		}
 	}
 }

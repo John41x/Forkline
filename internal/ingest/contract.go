@@ -14,6 +14,7 @@ type Contract struct {
 	id        int64
 	validator *contract.Validator
 	columns   []table.Column
+	limit     float64 // share of quarantined records above which a batch is a breach
 }
 
 // NewContract prepares a stored contract.
@@ -22,5 +23,5 @@ func NewContract(v catalog.ContractVersion) (*Contract, error) {
 	if err != nil {
 		return nil, fmt.Errorf("contract %d: %w", v.ID, err)
 	}
-	return &Contract{id: v.ID, validator: validator, columns: v.Contract.TableColumns()}, nil
+	return &Contract{id: v.ID, validator: validator, columns: v.Contract.TableColumns(), limit: v.Contract.BreachLimit()}, nil
 }

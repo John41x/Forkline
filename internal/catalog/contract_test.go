@@ -112,4 +112,29 @@ func TestContracts(t *testing.T) {
 	if products[0].ContractID != nil || products[1].ContractID == nil || *products[1].ContractID != third.ID {
 		t.Fatalf("listed contracts %v and %v, want none and %d", products[0].ContractID, products[1].ContractID, third.ID)
 	}
+
+	// A change of the limit alone is a new version, and it is kept. Zero is the limit
+	// most easily lost on the way, as if it had been left out.
+	last := third.ID
+	for _, limit := range []float64{0.05, 0} {
+		limited := first
+		limited.QuarantineLimit = &limit
+		for sent := range 2 {
+			v, err := c.PutContract(t.Context(), "shipments", limited)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sent == 0 && v.ID <= last || sent == 1 && v.ID != last {
+				t.Fatalf("limit %g sent %d times before: version %d after %d", limit, sent, v.ID, last)
+			}
+			last = v.ID
+		}
+		current, err := c.CurrentContract(t.Context(), "shipments")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if current.ID != last || current.Contract.BreachLimit() != limit {
+			t.Fatalf("current is %d with limit %g, want %d with %g", current.ID, current.Contract.BreachLimit(), last, limit)
+		}
+	}
 }

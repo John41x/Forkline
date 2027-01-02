@@ -219,8 +219,10 @@ function newContractForm(product) {
   label.append(text);
   const buttons = el("div", undefined, "buttons");
   buttons.append(save, example);
+  const help = el("p", '"quarantine_limit" sets the share of bad records in a batch that counts as ' +
+    "a breach, e.g. 0.05 for 5%. It is 10% if left out.");
   const form = el("form");
-  form.append(label, buttons);
+  form.append(label, help, buttons);
   const view = el("details", undefined, "panel");
   view.append(summary, form, message);
 

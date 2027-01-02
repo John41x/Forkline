@@ -8,7 +8,8 @@ import (
 	"strconv"
 )
 
-// Change is one difference between two contracts.
+// Change is one difference between two contracts. Column is empty for a difference in
+// the contract as a whole.
 type Change struct {
 	Column string     `json:"column"`
 	Kind   ChangeKind `json:"kind"`
@@ -16,7 +17,7 @@ type Change struct {
 	New    string     `json:"new,omitempty"`
 }
 
-// ChangeKind says what about a column differs.
+// ChangeKind says what differs.
 type ChangeKind string
 
 // The kinds of change.
@@ -28,16 +29,23 @@ const (
 	MinChanged      ChangeKind = "min"
 	MaxChanged      ChangeKind = "max"
 	AllowedChanged  ChangeKind = "allowed"
+	// QuarantineLimitChanged belongs to the contract, not to a column.
+	QuarantineLimitChanged ChangeKind = "quarantine_limit"
 )
 
 // Diff lists how after differs from before, matching columns by name. It is nil when
-// they accept the same rows apart from the order of columns.
+// they accept the same rows apart from the order of columns, and have the same breach
+// limit, whether it is written out or left to the default.
 func Diff(before, after Contract) []Change {
 	old := make(map[string]Column, len(before.Columns))
 	for _, column := range before.Columns {
 		old[column.Name] = column
 	}
 	var changes []Change
+	// The limits in effect are compared, so writing out the default is no change.
+	if was, now := boundText(new(before.BreachLimit())), boundText(new(after.BreachLimit())); was != now {
+		changes = append(changes, Change{Kind: QuarantineLimitChanged, Old: was, New: now})
+	}
 	for _, column := range after.Columns {
 		was, ok := old[column.Name]
 		if !ok {

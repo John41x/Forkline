@@ -125,7 +125,7 @@ func addBatch(uses []catalog.ContractUse, b batch, c checked) []catalog.Contract
 	use.Read += c.counts.Read
 	use.Valid += c.counts.Valid
 	use.Quarantined += c.counts.Quarantined
-	if use.Breach == nil && tooMany(c.counts) {
+	if use.Breach == nil && tooMany(c.counts, b.contract.limit) {
 		// A batch with quarantined records has at least one reason.
 		most := slices.MinFunc(c.reasons, compareReasons)
 		use.Breach = &catalog.Breach{

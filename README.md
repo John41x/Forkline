@@ -20,7 +20,8 @@ login yet, so keep it on your own machine.
   its position and every rule it broke. A load is stored only if the records
   read equal the valid and quarantined ones together.
 - **Breach reports.** A load reports the first batch in which clearly more than
-  10% of the records were quarantined.
+  10% of the records were quarantined. That is the default; a contract can set
+  its own `quarantine_limit`, from 0 to 1.
 - **Comparison.** Two branches are compared by rows and columns with DuckDB.
   The rows of files that both branches share are not read.
 - **Drift checks.** Data can satisfy its contract and still be wrong, such as

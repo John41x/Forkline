@@ -15,6 +15,20 @@ import (
 // Contract is the columns a product promises.
 type Contract struct {
 	Columns []Column `json:"columns"`
+	// QuarantineLimit is the share of a batch, 0 to 1, that may be quarantined before it
+	// is a breach; nil means DefaultQuarantineLimit.
+	QuarantineLimit *float64 `json:"quarantine_limit,omitempty"`
+}
+
+// DefaultQuarantineLimit is the limit of a contract that sets none.
+const DefaultQuarantineLimit = 0.10
+
+// BreachLimit returns the share of quarantined records above which a batch is a breach.
+func (c Contract) BreachLimit() float64 {
+	if c.QuarantineLimit == nil {
+		return DefaultQuarantineLimit
+	}
+	return *c.QuarantineLimit
 }
 
 // Column is one column and the values it may hold.
@@ -64,6 +78,10 @@ func (c Contract) TableColumns() []table.Column {
 func (c Contract) check() error {
 	if len(c.Columns) == 0 {
 		return errors.New("no columns")
+	}
+	// Written so that NaN, which compares false with everything, is refused too.
+	if limit := c.BreachLimit(); !(limit >= 0 && limit <= 1) {
+		return fmt.Errorf("quarantine_limit %g is not a share from 0 to 1", limit)
 	}
 	seen := make(map[string]bool, len(c.Columns))
 	for _, column := range c.Columns {
