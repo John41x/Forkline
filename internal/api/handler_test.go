@@ -29,8 +29,10 @@ type fakeCatalog struct {
 	put     []contract.Contract
 	load    catalog.Load
 	files   []catalog.Object
-	heads   map[string]int64 // by branch; the commit's files are named after its number
-	rows    []int64          // if not nil, the rows of each file of a commit, otherwise one file
+	// what SetInputs answers
+	inputsErr error
+	heads     map[string]int64 // by branch; the commit's files are named after its number
+	rows      []int64          // if not nil, the rows of each file of a commit, otherwise one file
 }
 
 func (f *fakeCatalog) GetLoad(context.Context, int64) (catalog.Load, []catalog.Object, error) {

@@ -19,6 +19,7 @@ import (
 	"github.com/John41x/Forkline/internal/contract"
 	"github.com/John41x/Forkline/internal/diff"
 	"github.com/John41x/Forkline/internal/ingest"
+	"github.com/John41x/Forkline/internal/lineage"
 	"github.com/John41x/Forkline/internal/promote"
 	"github.com/John41x/Forkline/internal/quarantine"
 	"github.com/John41x/Forkline/internal/synth"
@@ -56,6 +57,8 @@ type Catalog interface {
 	GetLoad(ctx context.Context, id int64) (catalog.Load, []catalog.Object, error)
 	ListPromotions(ctx context.Context, product string, limit int) ([]catalog.Promotion, error)
 	CommitFile(ctx context.Context, product string, commitID int64, hash string) (catalog.Object, error)
+	SetInputs(ctx context.Context, product string, inputs []lineage.Input) error
+	Lineage(ctx context.Context) (map[string][]lineage.Input, error)
 }
 
 // Files finds the stored files.
@@ -109,6 +112,8 @@ func Handler(c Catalog, l Loader, q Quarantine, d Differ, p Promoter, files File
 	mux.HandleFunc("POST /v1/products", h.createProduct)
 	mux.HandleFunc("POST /v1/products/{product}/branches", h.createBranch)
 	mux.HandleFunc("GET /v1/products/{product}/branches/{branch}/commits", h.branchHistory)
+	mux.HandleFunc("PUT /v1/products/{product}/inputs", h.putInputs)
+	mux.HandleFunc("GET /v1/lineage", h.listLineage)
 	mux.HandleFunc("GET /v1/products/{product}/diff", h.compareBranches)
 	mux.HandleFunc("GET /v1/products/{product}/drift", h.checkDrift)
 	mux.HandleFunc("GET /v1/products/{product}/promotion-plan", h.planPromotion)

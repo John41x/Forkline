@@ -45,6 +45,9 @@ const sendForms = new Map();
 const getForms = new Map();
 const compareForms = new Map();
 const promoteForms = new Map();
+const inputForms = new Map();
+// What each product is made from.
+let lineage = [];
 // Quarantine details by load. A finished load does not change, so each is fetched once.
 const quarantines = new Map();
 let rendered = "";
@@ -818,6 +821,102 @@ function promoteForm(product) {
   return view;
 }
 
+// "total: weight, pieces; id: key" as columns by column. The server says what is wrong with it.
+function parseColumns(text) {
+  const columns = new Map();
+  for (const part of text.split(";")) {
+    if (!part.trim()) continue;
+    const colon = part.indexOf(":");
+    const name = (colon < 0 ? part : part.slice(0, colon)).trim();
+    const from = colon < 0 ? [] : part.slice(colon + 1).split(",").map((s) => s.trim()).filter(Boolean);
+    columns.set(name, [...(columns.get(name) ?? []), ...from]);
+  }
+  return Object.fromEntries(columns);
+}
+
+const columnsText = (columns) => Object.entries(columns ?? {})
+  .map(([column, from]) => `${column} from ${from.join(", ")}`)
+  .join("; ") || "all columns";
+
+function newInputsForm(product) {
+  const list = el("div");
+  const upstream = el("select");
+  upstream.required = true;
+  const columns = el("input");
+  columns.autocomplete = "off";
+  columns.placeholder = "total_weight: weight_kg, pieces; id: shipment_id";
+  const button = el("button", "Add input");
+  const message = el("p", undefined, "error");
+  message.setAttribute("role", "alert");
+  const form = el("form", undefined, "field");
+  form.append(labelled("Made from", upstream), labelled("Columns", columns), button);
+  const help = el("p", "Columns are written as column: upstream columns; leave empty if not known.");
+  const view = el("details", undefined, "panel");
+  view.append(el("summary", "Inputs"), list, form, help, message);
+  const state = { view, upstream, form, help, list, inputs: [], shown: "" };
+
+  // Sends the whole new list. One change at a time, so that none undoes another.
+  const save = async (inputs) => {
+    const buttons = () => [button, ...list.querySelectorAll("button")];
+    if (button.disabled) return false;
+    for (const b of buttons()) b.disabled = true;
+    message.textContent = "";
+    try {
+      const saved = await request(`/v1/products/${encodeURIComponent(product)}/inputs`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ inputs }),
+      });
+      state.inputs = saved.inputs;
+      await refresh();
+      return true;
+    } catch (err) {
+      message.textContent = err.message;
+      return false;
+    } finally {
+      for (const b of buttons()) b.disabled = false;
+    }
+  };
+  state.remove = (name) => save(state.inputs.filter((input) => input.product !== name));
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const added = { product: upstream.value, columns: parseColumns(columns.value) };
+    if (await save([...state.inputs, added])) columns.value = "";
+  });
+  return state;
+}
+
+function inputsForm(product) {
+  if (!inputForms.has(product.name)) inputForms.set(product.name, newInputsForm(product.name));
+  const state = inputForms.get(product.name);
+  state.inputs = lineage.find((p) => p.name === product.name)?.inputs ?? [];
+  const shown = JSON.stringify(state.inputs);
+  if (shown !== state.shown) {
+    state.shown = shown;
+    const rows = table(["Made from", "Columns", ""]);
+    for (const input of state.inputs) {
+      const remove = el("button", "Remove", "toggle");
+      remove.type = "button";
+      remove.setAttribute("aria-label", `Remove input ${input.product}`);
+      remove.addEventListener("click", () => state.remove(input.product));
+      const action = el("td");
+      action.append(remove);
+      rows.tBodies[0].insertRow().append(
+        el("td", input.product, "branch-name"),
+        el("td", columnsText(input.columns), "commit-message"),
+        action,
+      );
+    }
+    state.list.replaceChildren(state.inputs.length ? rows : el("p", "No inputs."));
+  }
+  const others = products.map((p) => p.name)
+    .filter((name) => name !== product.name && !state.inputs.some((input) => input.product === name));
+  setBranches(state.upstream, others);
+  state.form.hidden = state.help.hidden = others.length === 0;
+  return state.view;
+}
+
 function newRows(load) {
   if (load.state === "running") return "pending";
   const added = load.added.toLocaleString();
@@ -970,7 +1069,7 @@ function renderLoads() {
 
 function render() {
   // Leaving an unchanged page alone avoids flicker and keeps text selections.
-  const state = JSON.stringify([products, [...histories].map(([key, h]) => [key, h.commits, h.error])]);
+  const state = JSON.stringify([products, lineage, [...histories].map(([key, h]) => [key, h.commits, h.error])]);
   if (state === rendered) return;
   rendered = state;
 
@@ -1002,6 +1101,7 @@ function renderProducts() {
       product.branches.length ? branchTable(product.name, product.branches) : el("p", "No branches yet."),
       branchForm(product),
       contractForm(product),
+      inputsForm(product),
     );
     if (product.branches.length) {
       section.append(loadForm(product), sendForm(product), getForm(product), compareForm(product), promoteForm(product));
@@ -1016,6 +1116,7 @@ async function refresh() {
     // Loads first: a load seen as finished is then already in the branches read after it.
     ({ loads } = await request("/v1/loads"));
     ({ products } = await request("/v1/products"));
+    ({ products: lineage } = await request("/v1/lineage"));
     // Load before rendering, so the page changes once.
     await Promise.all([...histories].map(([key, history]) => loadHistory(key, history)));
     renderLoads();

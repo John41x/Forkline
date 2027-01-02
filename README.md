@@ -17,6 +17,8 @@ This is work in progress. It has no login yet, so keep it on your own machine.
   the next batch on.
 - **Your own data.** Records go in over HTTP as newline-delimited JSON, from
   any language, and a branch's data comes out as Parquet files.
+- **Lineage.** A product can say which products and columns it is made from.
+  Circles are refused.
 - **Quarantine.** A record that breaks its contract is kept byte for byte, with
   its position and every rule it broke. A load is stored only if the records
   read equal the valid and quarantined ones together.
@@ -101,6 +103,7 @@ keep giving the same data after the branch has moved.
   workers there are.
 - `internal/table` and `internal/quarantine` write Parquet files, and
   `internal/diff` compares them and checks for drift.
+- `internal/lineage` works out what could have influenced a column.
 - `internal/promote` decides whether data may move to the next stage.
 - `internal/api` and `internal/ui` are the HTTP API and the web console.
 
