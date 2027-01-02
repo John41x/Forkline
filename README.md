@@ -30,7 +30,8 @@ login yet, so keep it on your own machine.
 - **Promotion.** Data goes from `dev` to `uat` to `prod`, one stage at a time.
   Before each step Forkline looks for data that would be lost, breaches,
   changed columns and drift. A failed check blocks the step unless someone
-  gives a reason, which is kept. Lost data always blocks it.
+  gives a reason, which is kept. Lost data always blocks it. If the next stage
+  is still empty, the oldest waiting load is what later ones are compared with.
 
 Still to come: tracing a bad result back to the deployment that caused it.
 

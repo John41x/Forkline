@@ -200,16 +200,48 @@ func TestEachCheckBlocks(t *testing.T) {
 	}
 }
 
-func TestFirstPromotionSkipsComparisons(t *testing.T) {
+func TestFirstPromotion(t *testing.T) {
+	const note = "uat has no rows yet, so later commits were compared with commit 2"
+	for _, tt := range []struct {
+		name           string
+		dev            int64
+		bad            string
+		status         catalog.CheckStatus
+		columns, drift []string
+		checked        int
+	}{
+		{"one load has nothing to compare with", 2, "", catalog.CheckSkipped,
+			[]string{"uat has no rows yet, so there is nothing to compare with"},
+			[]string{"uat has no rows yet, so there is nothing to compare with"}, 0},
+		{"later loads are compared with the oldest", 4, "", catalog.CheckPassed, []string{note}, []string{note}, 2},
+		{"a bad later load fails", 4, "b", catalog.CheckFailed,
+			[]string{"commit 3: y is missing from the new data", note},
+			[]string{"commit 3: x changed: number of different values", note}, 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := healthy()
+			f.heads["uat"], f.heads["dev"], f.bad = 1, tt.dev, tt.bad
+			plan, err := New(f, f).Plan(t.Context(), "parcels", "dev")
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []catalog.Check{
+				{Name: CheckColumns, Status: tt.status, Details: tt.columns},
+				{Name: CheckDrift, Status: tt.status, Details: tt.drift},
+			}
+			if !reflect.DeepEqual(plan.Checks[2:], want) || f.checked != tt.checked {
+				t.Errorf("%d comparisons and checks %+v, want %d and %+v", f.checked, plan.Checks[2:], tt.checked, want)
+			}
+		})
+	}
+
+	// A breach counts whether or not there is anything to compare with.
 	f := healthy()
-	f.heads["uat"] = 1
-	f.loads[1] = load(4, true)
+	f.heads["uat"], f.heads["dev"] = 1, 2
+	f.loads[0] = load(2, true)
 	plan, err := New(f, f).Plan(t.Context(), "parcels", "dev")
 	if err != nil {
 		t.Fatal(err)
-	}
-	if plan.Checks[2].Status != catalog.CheckSkipped || plan.Checks[3].Status != catalog.CheckSkipped {
-		t.Errorf("checks %+v, want columns and drift skipped", plan.Checks)
 	}
 	if got := failed(plan); !slices.Equal(got, []string{CheckBreaches}) {
 		t.Errorf("failed checks %v, want the breach only", got)

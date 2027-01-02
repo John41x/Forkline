@@ -200,14 +200,18 @@ func (p *Planner) check(ctx context.Context, plan Plan) (Plan, error) {
 	if err != nil {
 		return Plan{}, err
 	}
-	columns, drift, err := p.compare(ctx, commits, before, pending)
+	found, err := p.compare(ctx, commits, before, pending)
 	if err != nil {
 		return Plan{}, err
 	}
-	plan.Checks = []catalog.Check{history, checked(CheckBreaches, breaches), checked(CheckColumns, columns), checked(CheckDrift, drift)}
-	if !slices.ContainsFunc(before, func(file catalog.Object) bool { return file.RowCount > 0 }) {
+	plan.Checks = []catalog.Check{history, checked(CheckBreaches, breaches), checked(CheckColumns, found.columns), checked(CheckDrift, found.drift)}
+	if !hasRows(before) {
 		for i := range plan.Checks[2:] {
 			check := &plan.Checks[2+i]
+			if found.compared {
+				check.Details = append(check.Details, fmt.Sprintf("%s has no rows yet, so later commits were compared with commit %d", plan.Target, found.baseline))
+				continue
+			}
 			check.Status = catalog.CheckSkipped
 			check.Details = []string{plan.Target + " has no rows yet, so there is nothing to compare with"}
 		}
@@ -215,14 +219,28 @@ func (p *Planner) check(ctx context.Context, plan Plan) (Plan, error) {
 	return plan, nil
 }
 
+func hasRows(files []catalog.Object) bool {
+	return slices.ContainsFunc(files, func(file catalog.Object) bool { return file.RowCount > 0 })
+}
+
+// comparison is what comparing the pending commits found.
+type comparison struct {
+	columns, drift []string // problems
+	compared       bool     // at least one commit had something to be compared with
+	baseline       int64    // the commit that stood in for a target without rows
+}
+
 // compare checks the pending files against the target's. It takes those of each commit on
-// their own, as a later good load would otherwise hide an earlier bad one.
-func (p *Planner) compare(ctx context.Context, commits []catalog.Commit, before []catalog.Object, pending map[string]catalog.Object) (columns, drift []string, err error) {
+// their own, as a later good load would otherwise hide an earlier bad one. If the target has
+// no rows, the oldest commit that has some takes its place, or a first promotion would let
+// everything through.
+func (p *Planner) compare(ctx context.Context, commits []catalog.Commit, before []catalog.Object, pending map[string]catalog.Object) (comparison, error) {
+	var found comparison
 	left := maps.Clone(pending)
 	for _, commit := range slices.Backward(commits) {
 		files, err := p.catalog.CommitObjects(ctx, commit.ID)
 		if err != nil {
-			return nil, nil, err
+			return comparison{}, err
 		}
 		after := slices.Clone(before)
 		for _, file := range files {
@@ -234,18 +252,23 @@ func (p *Planner) compare(ctx context.Context, commits []catalog.Commit, before 
 		if len(after) == len(before) {
 			continue
 		}
+		if !hasRows(before) {
+			before, found.baseline = after, commit.ID
+			continue
+		}
 		result, err := p.drifter.Drift(ctx, before, after)
 		if err != nil {
-			return nil, nil, err
+			return comparison{}, err
 		}
+		found.compared = true
 		for _, problem := range columnChanges(result) {
-			columns = append(columns, fmt.Sprintf("commit %d: %s", commit.ID, problem))
+			found.columns = append(found.columns, fmt.Sprintf("commit %d: %s", commit.ID, problem))
 		}
 		for _, problem := range drifted(result) {
-			drift = append(drift, fmt.Sprintf("commit %d: %s", commit.ID, problem))
+			found.drift = append(found.drift, fmt.Sprintf("commit %d: %s", commit.ID, problem))
 		}
 	}
-	return columns, drift, nil
+	return found, nil
 }
 
 // checked returns a check that failed if there are any problems.
