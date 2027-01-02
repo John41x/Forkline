@@ -33,7 +33,14 @@ func (h handler) putInputs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	product := r.PathValue("product")
-	unknown, err := h.unknownColumn(r.Context(), product, body.Inputs)
+	names := map[string][]string{} // by product, the columns named of it
+	for _, in := range body.Inputs {
+		for column, from := range in.Columns {
+			names[product] = append(names[product], column)
+			names[in.Product] = append(names[in.Product], from...)
+		}
+	}
+	unknown, err := h.unknownColumn(r.Context(), names)
 	if err == nil && unknown != "" {
 		writeError(w, http.StatusBadRequest, unknown)
 		return
@@ -90,16 +97,9 @@ func validInputs(inputs []lineage.Input) bool {
 	return true
 }
 
-// unknownColumn says which named column a contract does not have, if any. A typo would
+// unknownColumn says which column, of those named by product, a contract does not have, if any. A typo would
 // make blame miss a cause. A product without a contract is not checked.
-func (h handler) unknownColumn(ctx context.Context, product string, inputs []lineage.Input) (string, error) {
-	named := map[string][]string{} // by product, the columns named of it
-	for _, in := range inputs {
-		for column, from := range in.Columns {
-			named[product] = append(named[product], column)
-			named[in.Product] = append(named[in.Product], from...)
-		}
-	}
+func (h handler) unknownColumn(ctx context.Context, named map[string][]string) (string, error) {
 	for _, name := range slices.Sorted(maps.Keys(named)) {
 		version, err := h.catalog.CurrentContract(ctx, name)
 		if errors.Is(err, catalog.ErrNoContract) {

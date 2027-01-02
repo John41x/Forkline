@@ -19,6 +19,8 @@ This is work in progress. It has no login yet, so keep it on your own machine.
   any language, and a branch's data comes out as Parquet files.
 - **Lineage.** A product can say which products and columns it is made from.
   Circles are refused.
+- **Releases.** Each release of the code that makes a product can be recorded, and
+  Forkline can list those that could have caused a breach.
 - **Quarantine.** A record that breaks its contract is kept byte for byte, with
   its position and every rule it broke. A load is stored only if the records
   read equal the valid and quarantined ones together.

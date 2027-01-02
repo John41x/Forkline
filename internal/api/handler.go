@@ -59,6 +59,8 @@ type Catalog interface {
 	CommitFile(ctx context.Context, product string, commitID int64, hash string) (catalog.Object, error)
 	SetInputs(ctx context.Context, product string, inputs []lineage.Input) error
 	Lineage(ctx context.Context) (map[string][]lineage.Input, error)
+	Deploy(ctx context.Context, product, branch, version string, columns []string) (catalog.Deployment, error)
+	ListDeployments(ctx context.Context, product string, limit int) ([]catalog.Deployment, error)
 }
 
 // Files finds the stored files.
@@ -114,6 +116,8 @@ func Handler(c Catalog, l Loader, q Quarantine, d Differ, p Promoter, files File
 	mux.HandleFunc("GET /v1/products/{product}/branches/{branch}/commits", h.branchHistory)
 	mux.HandleFunc("PUT /v1/products/{product}/inputs", h.putInputs)
 	mux.HandleFunc("GET /v1/lineage", h.listLineage)
+	mux.HandleFunc("GET /v1/products/{product}/deployments", h.listDeployments)
+	mux.HandleFunc("POST /v1/products/{product}/deployments", h.deploy)
 	mux.HandleFunc("GET /v1/products/{product}/diff", h.compareBranches)
 	mux.HandleFunc("GET /v1/products/{product}/drift", h.checkDrift)
 	mux.HandleFunc("GET /v1/products/{product}/promotion-plan", h.planPromotion)

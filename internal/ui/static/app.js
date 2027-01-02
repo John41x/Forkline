@@ -46,6 +46,7 @@ const getForms = new Map();
 const compareForms = new Map();
 const promoteForms = new Map();
 const inputForms = new Map();
+const releaseForms = new Map();
 // What each product is made from.
 let lineage = [];
 // Quarantine details by load. A finished load does not change, so each is fetched once.
@@ -917,6 +918,82 @@ function inputsForm(product) {
   return state.view;
 }
 
+const releaseColumns = (columns) => columns?.join(", ") ?? "not said";
+
+function newReleaseForm(product) {
+  const path = `/v1/products/${encodeURIComponent(product)}/deployments`;
+  const branch = el("select");
+  branch.required = true;
+  const version = el("input");
+  version.required = true;
+  version.maxLength = 200;
+  version.autocomplete = "off";
+  const columns = el("input");
+  columns.autocomplete = "off";
+  columns.placeholder = "weight_kg, pieces";
+  const button = el("button", "Record release");
+  const message = el("p");
+  message.setAttribute("role", "status");
+  const list = el("div");
+  const form = el("form", undefined, "field");
+  form.append(labelled("Branch", branch), labelled("Version", version), labelled("Columns it changes", columns), button);
+  const view = el("details", undefined, "panel");
+  view.append(
+    el("summary", "Releases"),
+    el("p", "Record each release of the code that makes this data. Loads started after it count as made by it. " +
+      "Leave the columns empty if you are not sure what it changes."),
+    form, message, list,
+  );
+
+  const showList = async () => {
+    try {
+      const { deployments } = await request(path);
+      const rows = table(["When", "Branch", "Version", "Columns it changes"]);
+      for (const d of deployments) {
+        rows.tBodies[0].insertRow().append(
+          el("td", new Date(d.created_at).toLocaleString()),
+          el("td", d.branch),
+          el("td", d.version, "commit-message"),
+          el("td", releaseColumns(d.columns), "commit-message"),
+        );
+      }
+      list.replaceChildren(deployments.length ? rows : el("p", "No releases."));
+    } catch (err) {
+      list.replaceChildren(el("p", `Could not load the releases: ${err.message}`, "error"));
+    }
+  };
+  view.addEventListener("toggle", () => {
+    if (view.open) showList();
+  });
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    button.disabled = true;
+    const names = columns.value.split(",").map((name) => name.trim()).filter(Boolean);
+    try {
+      const done = await postJSON(path, {
+        branch: branch.value, version: version.value, ...(names.length ? { columns: names } : {}),
+      });
+      message.textContent = `Recorded ${done.version} on ${done.branch}.`;
+      message.className = "ok";
+      version.value = columns.value = "";
+      await showList();
+    } catch (err) {
+      message.textContent = err.message;
+      message.className = "error";
+    } finally {
+      button.disabled = false;
+    }
+  });
+  return { view, branch };
+}
+
+function releaseForm(product) {
+  if (!releaseForms.has(product.name)) releaseForms.set(product.name, newReleaseForm(product.name));
+  const { view, branch } = releaseForms.get(product.name);
+  setBranches(branch, product.branches.map((b) => b.name));
+  return view;
+}
+
 function newRows(load) {
   if (load.state === "running") return "pending";
   const added = load.added.toLocaleString();
@@ -1104,7 +1181,8 @@ function renderProducts() {
       inputsForm(product),
     );
     if (product.branches.length) {
-      section.append(loadForm(product), sendForm(product), getForm(product), compareForm(product), promoteForm(product));
+      section.append(loadForm(product), sendForm(product), getForm(product), compareForm(product), promoteForm(product),
+        releaseForm(product));
     }
     return section;
   }));
