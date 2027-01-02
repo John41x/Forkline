@@ -41,6 +41,8 @@ const branchForms = new Map();
 // The same goes for the contract and load forms.
 const contractForms = new Map();
 const loadForms = new Map();
+const sendForms = new Map();
+const getForms = new Map();
 const compareForms = new Map();
 const promoteForms = new Map();
 // Quarantine details by load. A finished load does not change, so each is fetched once.
@@ -374,6 +376,124 @@ function newLoadForm(product) {
 function loadForm(product) {
   if (!loadForms.has(product.name)) loadForms.set(product.name, newLoadForm(product.name));
   const { view, branch } = loadForms.get(product.name);
+  setBranches(branch, product.branches.map((b) => b.name));
+  return view;
+}
+
+function newSendForm(product) {
+  const branch = el("select");
+  const file = el("input");
+  file.type = "file";
+  file.required = true;
+  file.accept = ".ndjson,.jsonl,.json,.txt";
+  const button = el("button", "Send file");
+  const message = el("p", undefined, "error");
+  message.setAttribute("role", "alert");
+
+  const form = el("form", undefined, "field");
+  form.append(labelled("Branch", branch), labelled("File", file), button);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    button.disabled = true;
+    message.textContent = "";
+    try {
+      const path = `/v1/products/${encodeURIComponent(product)}/branches/${encodeURIComponent(branch.value)}/records`;
+      // The file itself is the body, so it is not read into memory first.
+      await request(path, { method: "POST", body: file.files[0] });
+      file.value = "";
+      await poll();
+    } catch (err) {
+      message.textContent = err.message;
+    } finally {
+      button.disabled = false;
+    }
+  });
+
+  const view = el("details", undefined, "panel");
+  view.append(
+    el("summary", "Send your own data"),
+    el("p", "One JSON record per line, checked against the contract."),
+    form,
+    message,
+  );
+  return { view, branch };
+}
+
+function sendForm(product) {
+  if (!sendForms.has(product.name)) sendForms.set(product.name, newSendForm(product.name));
+  const { view, branch } = sendForms.get(product.name);
+  setBranches(branch, product.branches.map((b) => b.name));
+  return view;
+}
+
+function fileSize(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  const [unit, factor] = bytes < 1024 ** 2 ? ["KiB", 1024] : ["MiB", 1024 ** 2];
+  return `${(bytes / factor).toLocaleString(undefined, { maximumFractionDigits: 1 })} ${unit}`;
+}
+
+function filesView({ commit_id, rows, files }) {
+  const view = el("div", undefined, "history");
+  view.append(el("p", `Commit ${commit_id}, rows: ${rows.toLocaleString()}.`));
+  if (files.length === 0) return view;
+  const list = table(["File", "Rows", "Size", ""]);
+  for (const file of files) {
+    const name = el("td", file.hash.slice(0, 12));
+    name.title = file.hash;
+    const link = el("a", "Download");
+    link.href = file.url;
+    link.download = `${file.hash}.parquet`;
+    link.setAttribute("aria-label", `Download file ${file.hash.slice(0, 12)}`);
+    const action = el("td");
+    action.append(link);
+    list.tBodies[0].insertRow().append(
+      name,
+      el("td", file.rows.toLocaleString()),
+      el("td", fileSize(file.size_bytes)),
+      action,
+    );
+  }
+  view.append(list);
+  return view;
+}
+
+function newGetForm(product) {
+  const branch = el("select");
+  const button = el("button", "List files");
+  const message = el("p", undefined, "error");
+  message.setAttribute("role", "alert");
+  const output = el("div");
+
+  const form = el("form", undefined, "field");
+  form.append(labelled("Branch", branch), button);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    // Both disabled, so the answer is always for the branch that is shown.
+    button.disabled = branch.disabled = true;
+    message.textContent = "";
+    output.replaceChildren();
+    try {
+      const path = `/v1/products/${encodeURIComponent(product)}/branches/${encodeURIComponent(branch.value)}/files`;
+      output.append(filesView(await request(path)));
+    } catch (err) {
+      message.textContent = err.message;
+    } finally {
+      button.disabled = branch.disabled = false;
+    }
+  });
+  branch.addEventListener("change", () => {
+    output.replaceChildren();
+    message.textContent = "";
+  });
+
+  const view = el("details", undefined, "panel");
+  view.append(el("summary", "Get data"), form, message, output);
+  return { view, branch };
+}
+
+function getForm(product) {
+  if (!getForms.has(product.name)) getForms.set(product.name, newGetForm(product.name));
+  const { view, branch } = getForms.get(product.name);
   setBranches(branch, product.branches.map((b) => b.name));
   return view;
 }
@@ -883,7 +1003,9 @@ function renderProducts() {
       branchForm(product),
       contractForm(product),
     );
-    if (product.branches.length) section.append(loadForm(product), compareForm(product), promoteForm(product));
+    if (product.branches.length) {
+      section.append(loadForm(product), sendForm(product), getForm(product), compareForm(product), promoteForm(product));
+    }
     return section;
   }));
 }

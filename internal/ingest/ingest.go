@@ -23,14 +23,18 @@ type Source interface {
 	Next(ctx context.Context) ([]byte, error)
 }
 
-// Config sizes the pool. A zero field takes its default. Memory in use is bounded by about
-// (2*Workers + 1) batches.
+// Config sizes the pool and limits uploads. A zero field takes its default. Memory in use is
+// bounded by about (2*Workers + 1) batches.
 type Config struct {
 	// Workers is the number of goroutines that check and write batches. The default is
 	// GOMAXPROCS, but at most 8, as each worker can add two batches to the memory in use.
 	Workers      int
 	BatchRecords int // most records in a batch; default 20,000
 	BatchBytes   int // most record bytes in a batch, unless one record is larger; default 16 MiB
+
+	SpoolDir       string // where uploads wait to be loaded; the system's temp directory if empty
+	MaxUploadBytes int64  // most bytes in one upload; default 1 GiB
+	MaxRecordBytes int    // most bytes in one uploaded record; default 1 MiB
 }
 
 // Result is a finished run. The files are stored but belong to no branch or load yet.
@@ -153,6 +157,12 @@ func (c Config) withDefaults() Config {
 	}
 	if c.BatchBytes <= 0 {
 		c.BatchBytes = 16 << 20
+	}
+	if c.MaxUploadBytes <= 0 {
+		c.MaxUploadBytes = 1 << 30
+	}
+	if c.MaxRecordBytes <= 0 {
+		c.MaxRecordBytes = 1 << 20
 	}
 	return c
 }

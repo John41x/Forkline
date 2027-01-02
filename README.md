@@ -6,8 +6,7 @@ Data from outside systems is often partly broken. Forkline checks every record
 on the way in, keeps the bad ones aside with the reason, and lets you try new
 data on a branch before anyone else sees it.
 
-This is work in progress. It loads generated sample shipments only, and has no
-login yet, so keep it on your own machine.
+This is work in progress. It has no login yet, so keep it on your own machine.
 
 ## What works
 
@@ -16,6 +15,8 @@ login yet, so keep it on your own machine.
 - **Contracts.** A contract says which columns a product has and what values
   they may hold. It can be replaced while a load is running, and applies from
   the next batch on.
+- **Your own data.** Records go in over HTTP as newline-delimited JSON, from
+  any language, and a branch's data comes out as Parquet files.
 - **Quarantine.** A record that breaks its contract is kept byte for byte, with
   its position and every rule it broke. A load is stored only if the records
   read equal the valid and quarantined ones together.
@@ -70,7 +71,24 @@ curl -X POST $api/products/parcels/branches -d '{"name":"uat"}'
 curl "$api/products/parcels/promotion-plan?source=dev"
 curl -X POST $api/products/parcels/promotions \
   -d '{"source":"dev","source_commit":2,"target_commit":4}'
+
+# Send your own records, one to a line. The carrier of the last one is not allowed.
+cat > shipments.ndjson <<'EOF'
+{"shipment_id":"MY-1","order_id":1,"carrier":"carrier-a","status":"created","origin":"NLRTM","destination":"DEHAM","weight_kg":12.5,"pieces":2,"hazardous":false,"shipped_at":"2026-03-01T10:00:00Z","delivered_at":null}
+{"shipment_id":"MY-2","order_id":2,"carrier":"carrier-b","status":"delivered","origin":"SGSIN","destination":"USLAX","weight_kg":800,"pieces":40,"hazardous":true,"shipped_at":"2026-03-01T11:00:00Z","delivered_at":"2026-03-20T09:30:00Z"}
+{"shipment_id":"MY-3","order_id":3,"carrier":"carrier-z","status":"created","origin":"CNSHA","destination":"WH-LYON","weight_kg":5,"pieces":1,"hazardous":false,"shipped_at":"2026-03-01T12:00:00Z","delivered_at":null}
+EOF
+# Not -d, which strips the newlines and so joins the records.
+curl -X POST $api/products/parcels/branches/dev/records --data-binary @shipments.ndjson
+
+# List the branch's files, then download one by its url.
+curl $api/products/parcels/branches/dev/files
+url=PASTE_A_URL_FROM_THE_LIST
+curl -o part.parquet "http://127.0.0.1:8080$url"
 ```
+
+DuckDB or pandas can read the downloaded files. The URLs name a commit, so they
+keep giving the same data after the branch has moved.
 
 ## How it is built
 

@@ -127,6 +127,27 @@ func (c *Catalog) CommitObjects(ctx context.Context, commitID int64) ([]Object, 
 	return objects, nil
 }
 
+// CommitFile returns a file of a commit of the product. Every other file gives ErrNotFound,
+// as the store also holds other products' files and quarantined records.
+func (c *Catalog) CommitFile(ctx context.Context, product string, commitID int64, hash string) (Object, error) {
+	var o Object
+	err := c.pool.QueryRow(ctx, `
+		SELECT o.hash, o.size_bytes, o.row_count, o.created_at
+		FROM products p
+		JOIN commits c ON c.product_id = p.id
+		JOIN commit_objects co ON co.commit_id = c.id
+		JOIN objects o ON o.hash = co.object_hash
+		WHERE p.name = $1 AND c.id = $2 AND o.hash = $3`, product, commitID, hash,
+	).Scan(&o.Hash, &o.SizeBytes, &o.RowCount, &o.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Object{}, fmt.Errorf("file %s of commit %d: %w", hash, commitID, ErrNotFound)
+	}
+	if err != nil {
+		return Object{}, fmt.Errorf("query commit file: %w", err)
+	}
+	return o, nil
+}
+
 // CreateBranch points a new branch at an existing commit of the same product.
 func (c *Catalog) CreateBranch(ctx context.Context, productID int64, name string, commitID int64) (Branch, error) {
 	b := Branch{Name: name, HeadCommitID: commitID}

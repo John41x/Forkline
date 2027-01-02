@@ -57,16 +57,17 @@ func run(ctx context.Context, addr, dataDir, databaseURL string) error {
 	}
 	// Loads stop on the same signal as the server. Close waits for them, and as the later
 	// defer it runs before the catalog closes.
-	loader := ingest.NewLoader(ctx, cat, files, ingest.Config{})
+	// On the data disk, as the system's temp directory may be in memory.
+	tmp := filepath.Join(dataDir, "tmp")
+	loader := ingest.NewLoader(ctx, cat, files, ingest.Config{SpoolDir: tmp})
 	defer loader.Close()
 
-	// On the data disk, as the system's temp directory may be in memory.
-	differ := diff.New(files, diff.Config{SpillDir: filepath.Join(dataDir, "tmp")})
+	differ := diff.New(files, diff.Config{SpillDir: tmp})
 
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", addr, err)
 	}
 	slog.Info("listening", "addr", ln.Addr().String())
-	return api.Serve(ctx, ln, api.Handler(cat, loader, quarantine.Reader{Store: files}, differ, promote.New(cat, differ)))
+	return api.Serve(ctx, ln, api.Handler(cat, loader, quarantine.Reader{Store: files}, differ, promote.New(cat, differ), files))
 }

@@ -55,11 +55,18 @@ type Catalog interface {
 	CurrentContract(ctx context.Context, product string) (catalog.ContractVersion, error)
 	GetLoad(ctx context.Context, id int64) (catalog.Load, []catalog.Object, error)
 	ListPromotions(ctx context.Context, product string, limit int) ([]catalog.Promotion, error)
+	CommitFile(ctx context.Context, product string, commitID int64, hash string) (catalog.Object, error)
+}
+
+// Files finds the stored files.
+type Files interface {
+	Path(hash string) (string, error)
 }
 
 // Loader runs the loads the API starts.
 type Loader interface {
 	Start(ctx context.Context, product, branch, message string, src ingest.Source) (catalog.Load, error)
+	StartUpload(ctx context.Context, product, branch string, body io.Reader) (catalog.Load, error)
 	List(ctx context.Context) ([]catalog.Load, error)
 	SwapContract(v catalog.ContractVersion) (int, error)
 }
@@ -87,11 +94,12 @@ type handler struct {
 	quarantine Quarantine
 	differ     Differ
 	promoter   Promoter
+	files      Files
 }
 
 // Handler returns the control plane's routes and web console.
-func Handler(c Catalog, l Loader, q Quarantine, d Differ, p Promoter) http.Handler {
-	h := handler{catalog: c, loader: l, quarantine: q, differ: d, promoter: p}
+func Handler(c Catalog, l Loader, q Quarantine, d Differ, p Promoter, files Files) http.Handler {
+	h := handler{catalog: c, loader: l, quarantine: q, differ: d, promoter: p, files: files}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
@@ -112,6 +120,9 @@ func Handler(c Catalog, l Loader, q Quarantine, d Differ, p Promoter) http.Handl
 		writeJSON(w, http.StatusOK, synth.Contract())
 	})
 	mux.HandleFunc("POST /v1/products/{product}/branches/{branch}/loads", h.startLoad)
+	mux.HandleFunc("POST /v1/products/{product}/branches/{branch}/records", h.uploadRecords)
+	mux.HandleFunc("GET /v1/products/{product}/branches/{branch}/files", h.branchFiles)
+	mux.HandleFunc("GET /v1/products/{product}/commits/{commit}/files/{hash}", h.commitFile)
 	mux.HandleFunc("GET /v1/loads", h.listLoads)
 	mux.HandleFunc("GET /v1/loads/{id}/quarantine", h.quarantinedRecords)
 	mux.Handle("GET /", ui.Handler())
@@ -431,6 +442,11 @@ func (h handler) startLoad(w http.ResponseWriter, r *http.Request) {
 	}
 
 	load, err := h.loader.Start(r.Context(), r.PathValue("product"), r.PathValue("branch"), message, src)
+	answerLoad(w, r, load, err)
+}
+
+// answerLoad answers a request to start a load.
+func answerLoad(w http.ResponseWriter, r *http.Request, load catalog.Load, err error) {
 	switch {
 	case errors.Is(err, catalog.ErrNotFound):
 		writeError(w, http.StatusNotFound, "no product or branch with that name")

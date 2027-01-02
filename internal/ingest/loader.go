@@ -81,18 +81,12 @@ func NewLoader(ctx context.Context, c Catalog, s *store.Store, cfg Config) *Load
 
 // Start checks that the product, contract and branch exist, then starts a load and returns
 // at once. ctx covers only those checks. Errors include catalog.ErrNotFound,
-// catalog.ErrNoContract, ErrBusy and ErrClosed.
+// catalog.ErrNoContract, ErrBusy and ErrClosed. A source that is an io.Closer is closed when
+// the load ends; if Start returns an error it is still the caller's.
 func (l *Loader) Start(ctx context.Context, product, branch, message string, src Source) (catalog.Load, error) {
-	version, err := l.catalog.CurrentContract(ctx, product)
+	productID, ct, err := l.target(ctx, product, branch)
 	if err != nil {
-		return catalog.Load{}, fmt.Errorf("start load: %w", err)
-	}
-	ct, err := NewContract(version)
-	if err != nil {
-		return catalog.Load{}, fmt.Errorf("start load: %w", err)
-	}
-	if _, err := l.catalog.GetBranch(ctx, version.ProductID, branch); err != nil {
-		return catalog.Load{}, fmt.Errorf("start load: %w", err)
+		return catalog.Load{}, err
 	}
 	// Reserved outside the lock, which must not wait for the database. A refused
 	// load leaves a gap in the IDs, which does no harm.
@@ -116,22 +110,38 @@ func (l *Loader) Start(ctx context.Context, product, branch, message string, src
 		return catalog.Load{}, ErrBusy
 	}
 	// The one read above is out of date if a newer one was saved since.
-	if newer := l.swapped[version.ProductID]; newer != nil && newer.id > ct.id {
+	if newer := l.swapped[productID]; newer != nil && newer.id > ct.id {
 		ct = newer
 	}
 	load := &catalog.Load{
-		ID: id, Product: product, ProductID: version.ProductID, Branch: branch,
+		ID: id, Product: product, ProductID: productID, Branch: branch,
 		ContractID: ct.id, Message: message, State: catalog.Running,
 		Reasons: []catalog.Reason{}, Contracts: []catalog.ContractUse{}, StartedAt: time.Now().UTC(),
 	}
 	l.loads = append(l.loads, load)
 	current := new(atomic.Pointer[Contract])
 	current.Store(ct)
-	l.reading[id] = readingLoad{productID: version.ProductID, contract: current}
+	l.reading[id] = readingLoad{productID: productID, contract: current}
 	// Added under the lock, so that Close cannot start waiting in between.
 	l.wg.Add(1)
 	go l.run(load, current.Load, src)
 	return snapshot(load), nil
+}
+
+// target checks that a load can go to this branch, and returns the product's ID and contract.
+func (l *Loader) target(ctx context.Context, product, branch string) (int64, *Contract, error) {
+	version, err := l.catalog.CurrentContract(ctx, product)
+	if err != nil {
+		return 0, nil, fmt.Errorf("start load: %w", err)
+	}
+	ct, err := NewContract(version)
+	if err != nil {
+		return 0, nil, fmt.Errorf("start load: %w", err)
+	}
+	if _, err := l.catalog.GetBranch(ctx, version.ProductID, branch); err != nil {
+		return 0, nil, fmt.Errorf("start load: %w", err)
+	}
+	return version.ProductID, ct, nil
 }
 
 // SwapContract makes v the contract of the running loads of its product, each from the next
@@ -168,6 +178,8 @@ func (l *Loader) run(load *catalog.Load, current func() *Contract, src Source) {
 		l.mu.Unlock()
 		warnBreaches(load, before, uses)
 	})
+	// Nothing reads the source from here on.
+	closeSource(src)
 	// No batch is left to cut, so a swap has nothing to change.
 	l.mu.Lock()
 	delete(l.reading, load.ID)

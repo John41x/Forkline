@@ -29,7 +29,8 @@ type fakeCatalog struct {
 	put     []contract.Contract
 	load    catalog.Load
 	files   []catalog.Object
-	heads   map[string]int64 // by branch; the commit's only file is named after its number
+	heads   map[string]int64 // by branch; the commit's files are named after its number
+	rows    []int64          // if not nil, the rows of each file of a commit, otherwise one file
 }
 
 func (f *fakeCatalog) GetLoad(context.Context, int64) (catalog.Load, []catalog.Object, error) {
@@ -100,6 +101,18 @@ func (f *fakeLoader) Start(ctx context.Context, product, branch, message string,
 	return catalog.Load{ID: 1, Product: product, Branch: branch, Message: message, State: catalog.Running}, nil
 }
 
+func (f *fakeLoader) StartUpload(_ context.Context, product, branch string, body io.Reader) (catalog.Load, error) {
+	data, err := io.ReadAll(body)
+	if err != nil {
+		return catalog.Load{}, err
+	}
+	if f.err != nil {
+		return catalog.Load{}, f.err
+	}
+	f.records = append(f.records, strings.Count(string(data), "\n"))
+	return catalog.Load{ID: 1, Product: product, Branch: branch, State: catalog.Running}, nil
+}
+
 func (f *fakeLoader) List(context.Context) ([]catalog.Load, error) {
 	return []catalog.Load{}, f.err
 }
@@ -135,7 +148,18 @@ func (f *fakeCatalog) CreateEmptyBranch(_ context.Context, product, name string)
 }
 
 func (f *fakeCatalog) CommitObjects(_ context.Context, id int64) ([]catalog.Object, error) {
-	return []catalog.Object{{Hash: fmt.Sprint(id)}}, f.err
+	if f.rows == nil {
+		return []catalog.Object{{Hash: fmt.Sprint(id)}}, f.err
+	}
+	objects := []catalog.Object{}
+	for _, rows := range f.rows {
+		objects = append(objects, catalog.Object{Hash: fmt.Sprint(id), RowCount: rows})
+	}
+	return objects, f.err
+}
+
+func (f *fakeCatalog) CommitFile(context.Context, string, int64, string) (catalog.Object, error) {
+	return catalog.Object{}, f.err
 }
 
 func (f *fakeCatalog) BranchHistory(_ context.Context, _, branch string, _ int) ([]catalog.Commit, error) {
@@ -205,7 +229,7 @@ func TestRoutes(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			f := &fakeCatalog{err: tt.catalogErr}
 			rec := httptest.NewRecorder()
-			Handler(f, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{}).ServeHTTP(rec, httptest.NewRequest(tt.method, tt.path, strings.NewReader(tt.body)))
+			Handler(f, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{}, nil).ServeHTTP(rec, httptest.NewRequest(tt.method, tt.path, strings.NewReader(tt.body)))
 			if rec.Code != tt.want {
 				t.Fatalf("status = %d, want %d", rec.Code, tt.want)
 			}
@@ -228,7 +252,7 @@ func TestCreateBranchSource(t *testing.T) {
 	} {
 		f := &fakeCatalog{}
 		rec := httptest.NewRecorder()
-		Handler(f, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{}).ServeHTTP(rec, httptest.NewRequest("POST", "/v1/products/shipments/branches", strings.NewReader(body)))
+		Handler(f, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{}, nil).ServeHTTP(rec, httptest.NewRequest("POST", "/v1/products/shipments/branches", strings.NewReader(body)))
 		if len(f.created) != 1 || f.created[0] != want {
 			t.Errorf("%s created %q, want %q", body, f.created, want)
 		}
@@ -240,7 +264,7 @@ func TestRejectsCrossSitePosts(t *testing.T) {
 	req := httptest.NewRequest("POST", "/v1/products", strings.NewReader(`{"name":"shipments"}`))
 	req.Header.Set("Sec-Fetch-Site", "cross-site")
 	rec := httptest.NewRecorder()
-	Handler(f, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{}).ServeHTTP(rec, req)
+	Handler(f, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{}, nil).ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden || len(f.created) != 0 {
 		t.Fatalf("status = %d, created = %v; want 403 and nothing created", rec.Code, f.created)
 	}
@@ -249,7 +273,7 @@ func TestRejectsCrossSitePosts(t *testing.T) {
 func startLoad(l *fakeLoader, body string) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest("POST", "/v1/products/shipments/branches/main/loads", strings.NewReader(body))
-	Handler(&fakeCatalog{}, l, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{}).ServeHTTP(rec, req)
+	Handler(&fakeCatalog{}, l, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{}, nil).ServeHTTP(rec, req)
 	return rec
 }
 
@@ -323,7 +347,7 @@ func TestPutContractInput(t *testing.T) {
 		f := &fakeCatalog{}
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest("PUT", "/v1/products/shipments/contract", strings.NewReader(tt.body))
-		Handler(f, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{}).ServeHTTP(rec, req)
+		Handler(f, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{}, nil).ServeHTTP(rec, req)
 
 		var got struct{ Error string }
 		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
@@ -339,7 +363,7 @@ func TestPutContractInput(t *testing.T) {
 // The console offers the example as a starting point, so saving it unchanged must work.
 func TestExampleContractCanBeSaved(t *testing.T) {
 	f := &fakeCatalog{}
-	h := Handler(f, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{})
+	h := Handler(f, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{}, nil)
 	example := httptest.NewRecorder()
 	h.ServeHTTP(example, httptest.NewRequest("GET", "/v1/examples/shipment-contract", nil))
 	rec := httptest.NewRecorder()
@@ -352,7 +376,7 @@ func TestExampleContractCanBeSaved(t *testing.T) {
 func TestListLoadsError(t *testing.T) {
 	rec := httptest.NewRecorder()
 	l := &fakeLoader{err: errors.New("dial tcp 10.0.0.5: refused")}
-	Handler(&fakeCatalog{}, l, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{}).ServeHTTP(rec, httptest.NewRequest("GET", "/v1/loads", nil))
+	Handler(&fakeCatalog{}, l, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{}, nil).ServeHTTP(rec, httptest.NewRequest("GET", "/v1/loads", nil))
 	if rec.Code != http.StatusInternalServerError || strings.Contains(rec.Body.String(), "10.0.0.5") {
 		t.Fatalf("status = %d, body %s; want 500 without the cause", rec.Code, rec.Body)
 	}
@@ -367,7 +391,7 @@ type quarantineAnswer struct {
 func getQuarantine(t *testing.T, c *fakeCatalog, q *fakeQuarantine) quarantineAnswer {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	Handler(c, &fakeLoader{}, q, &fakeDiffer{}, &fakePromoter{}).ServeHTTP(rec, httptest.NewRequest("GET", "/v1/loads/1/quarantine", nil))
+	Handler(c, &fakeLoader{}, q, &fakeDiffer{}, &fakePromoter{}, nil).ServeHTTP(rec, httptest.NewRequest("GET", "/v1/loads/1/quarantine", nil))
 	var got quarantineAnswer
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body %s", rec.Code, rec.Body)
@@ -442,7 +466,7 @@ func TestQuarantineReadError(t *testing.T) {
 		err:   errors.New("open /srv/data/a: permission denied"),
 	}
 	rec := httptest.NewRecorder()
-	Handler(c, &fakeLoader{}, q, &fakeDiffer{}, &fakePromoter{}).ServeHTTP(rec, httptest.NewRequest("GET", "/v1/loads/1/quarantine", nil))
+	Handler(c, &fakeLoader{}, q, &fakeDiffer{}, &fakePromoter{}, nil).ServeHTTP(rec, httptest.NewRequest("GET", "/v1/loads/1/quarantine", nil))
 	if rec.Code != http.StatusInternalServerError || strings.Contains(rec.Body.String(), "/srv/data") {
 		t.Fatalf("status = %d, body %s; want 500 without the cause", rec.Code, rec.Body)
 	}
@@ -452,7 +476,7 @@ func TestPutContractSwapsRunningLoads(t *testing.T) {
 	put := func(l *fakeLoader) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest("PUT", "/v1/products/shipments/contract", strings.NewReader(goodContract))
-		Handler(&fakeCatalog{}, l, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{}).ServeHTTP(rec, req)
+		Handler(&fakeCatalog{}, l, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{}, nil).ServeHTTP(rec, req)
 		return rec
 	}
 
@@ -498,7 +522,7 @@ func (f *fakeDiffer) Compare(_ context.Context, before, after []catalog.Object) 
 
 func TestCompareBranches(t *testing.T) {
 	d := &fakeDiffer{result: diff.Result{RowsAdded: 7, Columns: []diff.ColumnChange{}, Removed: []diff.Row{}, Added: []diff.Row{}}}
-	h := Handler(&fakeCatalog{heads: map[string]int64{"uat": 3, "dev": 5}}, &fakeLoader{}, &fakeQuarantine{}, d, &fakePromoter{})
+	h := Handler(&fakeCatalog{heads: map[string]int64{"uat": 3, "dev": 5}}, &fakeLoader{}, &fakeQuarantine{}, d, &fakePromoter{}, nil)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/products/p/diff?from=uat&to=dev", nil))
 	want := `{"from":{"branch":"uat","commit_id":3},"to":{"branch":"dev","commit_id":5},` +
@@ -513,7 +537,7 @@ func TestCompareBranches(t *testing.T) {
 
 func TestCheckDrift(t *testing.T) {
 	d := &fakeDiffer{drift: diff.DriftResult{RowsBefore: 9, RowsNew: 7, Columns: []diff.ColumnDrift{}, Unmatched: []diff.UnmatchedType{}}}
-	h := Handler(&fakeCatalog{heads: map[string]int64{"uat": 3, "dev": 5}}, &fakeLoader{}, &fakeQuarantine{}, d, &fakePromoter{})
+	h := Handler(&fakeCatalog{heads: map[string]int64{"uat": 3, "dev": 5}}, &fakeLoader{}, &fakeQuarantine{}, d, &fakePromoter{}, nil)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/products/p/drift?from=uat&to=dev", nil))
 	want := `{"from":{"branch":"uat","commit_id":3},"to":{"branch":"dev","commit_id":5},` +
@@ -542,7 +566,7 @@ func TestCompareBranchesErrors(t *testing.T) {
 		for _, route := range []string{"diff", "drift"} {
 			t.Run(route+": "+tt.name, func(t *testing.T) {
 				d := &fakeDiffer{err: tt.err}
-				h := Handler(&fakeCatalog{heads: map[string]int64{"dev": 5}}, &fakeLoader{}, &fakeQuarantine{}, d, &fakePromoter{})
+				h := Handler(&fakeCatalog{heads: map[string]int64{"dev": 5}}, &fakeLoader{}, &fakeQuarantine{}, d, &fakePromoter{}, nil)
 				rec := httptest.NewRecorder()
 				h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/products/p/"+route+"?"+tt.query, nil))
 				if rec.Code != tt.want || strings.Contains(rec.Body.String(), "secret") {
@@ -577,7 +601,7 @@ func (f *fakePromoter) Promote(_ context.Context, product, source string, source
 
 func promotion(p *fakePromoter, method, path, body string) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
-	Handler(&fakeCatalog{}, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{}, p).ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(body)))
+	Handler(&fakeCatalog{}, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{}, p, nil).ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(body)))
 	return rec
 }
 
