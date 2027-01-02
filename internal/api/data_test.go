@@ -31,7 +31,7 @@ const recordsPath = "/v1/products/shipments/branches/main/records"
 func upload(ctx context.Context, l *fakeLoader, body io.Reader) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest("POST", recordsPath, body).WithContext(ctx)
-	Handler(&fakeCatalog{}, l, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{}, nil).ServeHTTP(rec, req)
+	Handler(&fakeCatalog{}, l, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{}, nil, nil).ServeHTTP(rec, req)
 	return rec
 }
 
@@ -119,7 +119,7 @@ func serveUploads(t *testing.T, c *uploadCatalog, cfg ingest.Config) (*httptest.
 	cfg.SpoolDir = t.TempDir()
 	l := ingest.NewLoader(context.Background(), c, st, cfg)
 	t.Cleanup(l.Close)
-	server := httptest.NewServer(Handler(c, l, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{}, st))
+	server := httptest.NewServer(Handler(c, l, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{}, st, nil))
 	t.Cleanup(server.Close)
 	return server, cfg.SpoolDir
 }
@@ -272,7 +272,7 @@ func TestDownload(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := &oneFile{object: catalog.Object{Hash: stored.Hash, SizeBytes: stored.SizeBytes, CreatedAt: time.Now()}}
-	h := Handler(c, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{}, st)
+	h := Handler(c, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{}, st, nil)
 	get := func(method, path string, headers ...string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, path, nil)
 		for i := 0; i < len(headers); i += 2 {
@@ -334,7 +334,7 @@ func TestDownload(t *testing.T) {
 func TestBranchFiles(t *testing.T) {
 	list := func(c *fakeCatalog, branch string) (int, string) {
 		rec := httptest.NewRecorder()
-		Handler(c, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{}, nil).ServeHTTP(rec,
+		Handler(c, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{}, nil, nil).ServeHTTP(rec,
 			httptest.NewRequest("GET", "/v1/products/shipments/branches/"+branch+"/files", nil))
 		return rec.Code, rec.Body.String()
 	}

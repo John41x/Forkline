@@ -43,6 +43,7 @@ const (
 	CheckBreaches = "breaches"
 	CheckColumns  = "columns"
 	CheckDrift    = "drift"
+	CheckReleases = "releases"
 )
 
 // Catalog is the metadata storage that promotion needs.
@@ -51,6 +52,7 @@ type Catalog interface {
 	CommitObjects(ctx context.Context, commitID int64) ([]catalog.Object, error)
 	CommitsSince(ctx context.Context, base, head int64) ([]catalog.Commit, bool, error)
 	LoadsOfCommits(ctx context.Context, commitIDs []int64) ([]catalog.Load, error)
+	BlamedReleases(ctx context.Context, product string, commitIDs []int64) ([]catalog.BlamedRelease, error)
 	Promote(ctx context.Context, product string, p catalog.Promotion) (catalog.Promotion, error)
 }
 
@@ -106,7 +108,7 @@ func (p *Planner) Plan(ctx context.Context, product, source string) (Plan, error
 	if err != nil {
 		return Plan{}, err
 	}
-	return p.check(ctx, plan)
+	return p.check(ctx, product, plan)
 }
 
 // Promote makes the plan for these two commits again and, if nothing blocks it, moves the target.
@@ -120,7 +122,7 @@ func (p *Planner) Promote(ctx context.Context, product, source string, sourceCom
 	if plan.SourceCommit != sourceCommit || plan.TargetCommit != targetCommit {
 		return catalog.Promotion{}, ErrStale
 	}
-	if plan, err = p.check(ctx, plan); err != nil {
+	if plan, err = p.check(ctx, product, plan); err != nil {
 		return catalog.Promotion{}, err
 	}
 	if plan.UpToDate {
@@ -159,7 +161,7 @@ func (p *Planner) heads(ctx context.Context, product, source string) (Plan, erro
 	return plan, nil
 }
 
-func (p *Planner) check(ctx context.Context, plan Plan) (Plan, error) {
+func (p *Planner) check(ctx context.Context, product string, plan Plan) (Plan, error) {
 	if plan.UpToDate {
 		return plan, nil
 	}
@@ -200,13 +202,17 @@ func (p *Planner) check(ctx context.Context, plan Plan) (Plan, error) {
 	if err != nil {
 		return Plan{}, err
 	}
+	releases, err := p.blamed(ctx, product, commits)
+	if err != nil {
+		return Plan{}, err
+	}
 	found, err := p.compare(ctx, commits, before, pending)
 	if err != nil {
 		return Plan{}, err
 	}
-	plan.Checks = []catalog.Check{history, checked(CheckBreaches, breaches), checked(CheckColumns, found.columns), checked(CheckDrift, found.drift)}
+	plan.Checks = []catalog.Check{history, checked(CheckBreaches, breaches), checked(CheckColumns, found.columns), checked(CheckDrift, found.drift), checked(CheckReleases, releases)}
 	if !hasRows(before) {
-		for i := range plan.Checks[2:] {
+		for i := range plan.Checks[2:4] {
 			check := &plan.Checks[2+i]
 			if found.compared {
 				check.Details = append(check.Details, fmt.Sprintf("%s has no rows yet, so later commits were compared with commit %d", plan.Target, found.baseline))
@@ -279,13 +285,31 @@ func checked(name string, problems []string) catalog.Check {
 	return catalog.Check{Name: name, Status: catalog.CheckFailed, Details: problems}
 }
 
-// breaches finds the loads behind these commits that had a batch with too many bad records.
-func (p *Planner) breaches(ctx context.Context, commits []catalog.Commit) ([]string, error) {
+// blamed finds the releases that were found to have caused a breach somewhere, and that this
+// data may carry too. Only products that depend on such a release are held up by it.
+func (p *Planner) blamed(ctx context.Context, product string, commits []catalog.Commit) ([]string, error) {
+	found, err := p.catalog.BlamedReleases(ctx, product, commitIDs(commits))
+	if err != nil {
+		return nil, err
+	}
+	var problems []string
+	for _, r := range found {
+		problems = append(problems, fmt.Sprintf("release %s of %s caused the breach of load %d", r.Version, r.Product, r.LoadID))
+	}
+	return problems, nil
+}
+
+func commitIDs(commits []catalog.Commit) []int64 {
 	ids := make([]int64, len(commits))
 	for i, commit := range commits {
 		ids[i] = commit.ID
 	}
-	loads, err := p.catalog.LoadsOfCommits(ctx, ids)
+	return ids
+}
+
+// breaches finds the loads behind these commits that had a batch with too many bad records.
+func (p *Planner) breaches(ctx context.Context, commits []catalog.Commit) ([]string, error) {
+	loads, err := p.catalog.LoadsOfCommits(ctx, commitIDs(commits))
 	if err != nil {
 		return nil, err
 	}

@@ -19,8 +19,14 @@ This is work in progress. It has no login yet, so keep it on your own machine.
   any language, and a branch's data comes out as Parquet files.
 - **Lineage.** A product can say which products and columns it is made from.
   Circles are refused.
-- **Releases.** Each release of the code that makes a product can be recorded, and
-  Forkline can list those that could have caused a breach.
+- **Releases and blame.** Record each release of the code that makes a product.
+  When a load has a breach, Forkline looks at every release since the last good
+  load, in the product and everything it is made from, and compares the data
+  before and after each. It names a release only if that is the single
+  explanation, and otherwise says that it is ambiguous or that no release
+  explains it. Promotions of data that carries a blamed release are held up.
+  Unrelated products are not. It does not know which version of its inputs a
+  load used, so it assumes the latest.
 - **Quarantine.** A record that breaks its contract is kept byte for byte, with
   its position and every rule it broke. A load is stored only if the records
   read equal the valid and quarantined ones together.
@@ -106,6 +112,7 @@ keep giving the same data after the branch has moved.
 - `internal/table` and `internal/quarantine` write Parquet files, and
   `internal/diff` compares them and checks for drift.
 - `internal/lineage` works out what could have influenced a column.
+- `internal/blame` finds the release that caused a breach.
 - `internal/promote` decides whether data may move to the next stage.
 - `internal/api` and `internal/ui` are the HTTP API and the web console.
 

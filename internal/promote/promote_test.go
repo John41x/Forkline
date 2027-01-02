@@ -25,6 +25,17 @@ type fake struct {
 	checking func() // runs while the drift check does
 	checked  int
 	done     []catalog.Promotion
+	blamed   map[int64]catalog.BlamedRelease // by commit
+}
+
+func (f *fake) BlamedReleases(_ context.Context, _ string, ids []int64) ([]catalog.BlamedRelease, error) {
+	var found []catalog.BlamedRelease
+	for _, id := range ids {
+		if r, ok := f.blamed[id]; ok {
+			found = append(found, r)
+		}
+	}
+	return found, nil
 }
 
 func (f *fake) BranchHistory(_ context.Context, _, branch string, _ int) ([]catalog.Commit, error) {
@@ -127,7 +138,7 @@ func TestPlan(t *testing.T) {
 	want := Plan{
 		Source: "dev", Target: "uat", SourceCommit: 4, TargetCommit: 2,
 		CommitCount: 2, Commits: []catalog.Commit{{ID: 4}, {ID: 3}}, FilesAdded: 2, RowsAdded: 12,
-		Checks: []catalog.Check{passed(CheckHistory, true), passed(CheckBreaches, false), passed(CheckColumns, false), passed(CheckDrift, false)},
+		Checks: []catalog.Check{passed(CheckHistory, true), passed(CheckBreaches, false), passed(CheckColumns, false), passed(CheckDrift, false), passed(CheckReleases, false)},
 	}
 	if !reflect.DeepEqual(plan, want) {
 		t.Errorf("plan %+v, want %+v", plan, want)
@@ -144,6 +155,10 @@ func TestEachCheckBlocks(t *testing.T) {
 		{"breach in new data", func(f *fake) { f.loads[0] = load(3, true) }, CheckBreaches},
 		{"breach the target already has", func(f *fake) { f.loads = append(f.loads, load(2, true)) }, ""},
 		{"drift", func(f *fake) { f.drift.Columns[0].Drift = []diff.DriftKind{diff.DriftNulls} }, CheckDrift},
+		{"blamed release", func(f *fake) {
+			f.blamed = map[int64]catalog.BlamedRelease{3: {Product: "scans", Version: "v2", LoadID: 9}}
+		}, CheckReleases},
+		{"blamed release the target already has", func(f *fake) { f.blamed = map[int64]catalog.BlamedRelease{2: {}} }, ""},
 		{"column gone", func(f *fake) { unmatched(f, diff.UnmatchedType{Name: "y", Type: table.Bool}) }, CheckColumns},
 		{"column new", func(f *fake) { unmatched(f, diff.UnmatchedType{Name: "y", Type: table.Bool, New: true}) }, ""},
 		{"type changed", func(f *fake) {
@@ -229,8 +244,8 @@ func TestFirstPromotion(t *testing.T) {
 				{Name: CheckColumns, Status: tt.status, Details: tt.columns},
 				{Name: CheckDrift, Status: tt.status, Details: tt.drift},
 			}
-			if !reflect.DeepEqual(plan.Checks[2:], want) || f.checked != tt.checked {
-				t.Errorf("%d comparisons and checks %+v, want %d and %+v", f.checked, plan.Checks[2:], tt.checked, want)
+			if !reflect.DeepEqual(plan.Checks[2:4], want) || f.checked != tt.checked {
+				t.Errorf("%d comparisons and checks %+v, want %d and %+v", f.checked, plan.Checks[2:4], tt.checked, want)
 			}
 		})
 	}

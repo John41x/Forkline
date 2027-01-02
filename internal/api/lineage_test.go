@@ -23,7 +23,7 @@ func (f *fakeCatalog) Lineage(context.Context) (map[string][]lineage.Input, erro
 
 func serveLineage(f *fakeCatalog, method, path, body string) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
-	Handler(f, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{}, nil).
+	Handler(f, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{}, nil, nil).
 		ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(body)))
 	return rec
 }

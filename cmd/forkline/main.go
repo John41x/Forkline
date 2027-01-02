@@ -14,6 +14,7 @@ import (
 	"syscall"
 
 	"github.com/John41x/Forkline/internal/api"
+	"github.com/John41x/Forkline/internal/blame"
 	"github.com/John41x/Forkline/internal/catalog"
 	"github.com/John41x/Forkline/internal/diff"
 	"github.com/John41x/Forkline/internal/ingest"
@@ -69,5 +70,5 @@ func run(ctx context.Context, addr, dataDir, databaseURL string) error {
 		return fmt.Errorf("listen on %s: %w", addr, err)
 	}
 	slog.Info("listening", "addr", ln.Addr().String())
-	return api.Serve(ctx, ln, api.Handler(cat, loader, quarantine.Reader{Store: files}, differ, promote.New(cat, differ), files))
+	return api.Serve(ctx, ln, api.Handler(cat, loader, quarantine.Reader{Store: files}, differ, promote.New(cat, differ), files, blame.New(cat, differ)))
 }

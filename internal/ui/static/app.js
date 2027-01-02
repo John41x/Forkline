@@ -51,6 +51,8 @@ const releaseForms = new Map();
 let lineage = [];
 // Quarantine details by load. A finished load does not change, so each is fetched once.
 const quarantines = new Map();
+// What caused the breach of a load, by load.
+const causes = new Map();
 let rendered = "";
 let renderedLoads = "";
 
@@ -670,6 +672,7 @@ const CHECKS = {
   breaches: "No load with a breach",
   columns: "Columns kept",
   drift: "No drift",
+  releases: "No release that caused a breach",
 };
 
 function checksTable(checks) {
@@ -1034,7 +1037,72 @@ function contractsCell(load) {
     cell.append(el("div", `Breach at record ${(first_record + 1).toLocaleString()}: ` +
       `${percent}% of the batch quarantined, mostly ${violationText(use.breach)}`, "error"));
   }
+  if (load.state === "succeeded" && load.contracts.some((use) => use.breach)) {
+    const button = el("button", "Find cause", "toggle");
+    button.type = "button";
+    button.dataset.load = `cause-${load.id}`;
+    button.setAttribute("aria-expanded", String(Boolean(causes.get(load.id)?.open)));
+    button.setAttribute("aria-label", `Find the cause of the breach of load ${load.id}`);
+    button.addEventListener("click", () => toggleCause(load.id));
+    cell.append(button);
+  }
   return cell;
+}
+
+const OUTCOMES = {
+  cause: "Changed first",
+  followed: "Changed because of its input",
+  unchanged: "No change",
+  unrelated: "Cannot matter here",
+  unknown: "Cannot tell",
+};
+
+function causeView({ data, error }) {
+  const view = el("div", undefined, "detail");
+  if (error) view.append(el("p", `Could not find the cause: ${error}`, "error"));
+  if (!data) {
+    if (!error) view.append(el("p", "Looking for the cause"));
+    return view;
+  }
+  const { release } = data;
+  view.append(el("h4", {
+    found: release && `Caused by release ${release.version} of ${release.product}`,
+    ambiguous: "More than one possible cause, so no release is blamed",
+    none: "No release explains this",
+  }[data.status]));
+  view.append(el("p", (data.last_good_load_id
+    ? `The last good load was ${data.last_good_load_id}, and the first bad one ${data.onset_load_id}.`
+    : `The first bad load was ${data.onset_load_id}, with no good one before it.`)));
+  if (data.contract_changes.length > 0) {
+    view.append(el("p", "The contract changed in between, which can also be the cause."));
+  }
+  const list = table(["Product", "Release", "Result", "Why"]);
+  for (const finding of data.findings) {
+    const why = el("td", undefined, "commit-message");
+    why.append(...finding.details.map((text) => el("div", text)));
+    list.tBodies[0].insertRow().append(
+      el("td", finding.product),
+      el("td", finding.release?.version ?? "no new release", "commit-message"),
+      el("td", OUTCOMES[finding.outcome] ?? finding.outcome),
+      why,
+    );
+  }
+  view.append(list);
+  return view;
+}
+
+// Looks afresh each time it is opened, as the inputs of the products may have been corrected.
+async function toggleCause(id) {
+  const detail = { open: !causes.get(id)?.open, data: null, error: "" };
+  causes.set(id, detail);
+  renderLoads();
+  if (!detail.open) return;
+  try {
+    detail.data = await request(`/v1/loads/${id}/blame`, { method: "POST" });
+  } catch (err) {
+    detail.error = err.message;
+  }
+  renderLoads();
 }
 
 function quarantineView({ data, error }) {
@@ -1105,7 +1173,7 @@ function quarantinedCell(load) {
 
 // Separate from render(), so that a running load does not rebuild the products and their forms.
 function renderLoads() {
-  const state = JSON.stringify([loads, [...quarantines].map(([id, q]) => [id, q.open, Boolean(q.data), q.error])]);
+  const state = JSON.stringify([loads, [...quarantines].map(([id, q]) => [id, q.open, Boolean(q.data), q.error]), [...causes]]);
   if (state === renderedLoads) return;
   renderedLoads = state;
 
@@ -1135,6 +1203,13 @@ function renderLoads() {
       cell.colSpan = 10;
       cell.className = "detail-cell";
       cell.append(quarantineView(detail));
+    }
+    const cause = causes.get(load.id);
+    if (cause?.open) {
+      const cell = list.tBodies[0].insertRow().insertCell();
+      cell.colSpan = 10;
+      cell.className = "detail-cell";
+      cell.append(causeView(cause));
     }
   }
   // The scrolling container stays, so its position and focus survive an update.

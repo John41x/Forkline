@@ -189,7 +189,65 @@ func TestDeployments(t *testing.T) {
 		t.Errorf("load older than the deployment: %v", names(got))
 	}
 
+	// A blamed release holds up what was loaded while it was in use, by it or from it.
+	if err := c.SaveVerdict(t.Context(), onset.ID, nil, []byte(`{"n":1}`)); err != nil {
+		t.Fatal(err)
+	}
+	held := func(product string, loads ...Load) []BlamedRelease {
+		t.Helper()
+		var ids []int64
+		for _, l := range loads {
+			ids = append(ids, *l.CommitID)
+		}
+		found, err := c.BlamedReleases(t.Context(), product, ids)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return found
+	}
+	if got := held("scans", first, second); len(got) != 0 {
+		t.Errorf("without a culprit %+v is held up", got)
+	}
+	if err := c.SaveVerdict(t.Context(), onset.ID, &scans.ID, []byte(`{"n":2}`)); err != nil {
+		t.Fatal(err)
+	}
+	if body, err := c.Verdict(t.Context(), onset.ID); err != nil || string(body) != `{"n":2}` {
+		t.Errorf("verdict %s, %v", body, err)
+	}
+	blamed := []BlamedRelease{{DeploymentID: scans.ID, Product: "scans", Version: "scans-new", LoadID: onset.ID}}
 	deploy("scans", "dev", "scans-fixed")
+	fixed, later := good("scans"), good("reports")
+	crates := good("crates")
+	for _, tt := range []struct {
+		name, product string
+		loads         []Load
+		want          []BlamedRelease
+	}{
+		{"its own data", "scans", []Load{first}, blamed},
+		{"data made from it", "reports", []Load{before, onset}, blamed},
+		{"data from before it", "scans", []Load{old}, nil},
+		{"data made before it", "reports", []Load{before}, nil},
+		{"its own data after the fix", "scans", []Load{fixed}, nil},
+		{"data made after the fix", "reports", []Load{later}, nil},
+		{"an unrelated product", "crates", []Load{crates}, nil},
+		{"nothing waiting", "scans", nil, nil},
+	} {
+		if got := held(tt.product, tt.loads...); !slices.Equal(got, tt.want) {
+			t.Errorf("%s: held up by %+v, want %+v", tt.name, got, tt.want)
+		}
+	}
+	if _, err := c.Verdict(t.Context(), before.ID); !errors.Is(err, ErrNotFound) {
+		t.Errorf("load without a verdict: err = %v", err)
+	}
+	if err := c.SaveVerdict(t.Context(), 1<<40, nil, []byte(`{}`)); !errors.Is(err, ErrNotFound) {
+		t.Errorf("verdict on an unknown load: err = %v", err)
+	}
+	if got, err := c.GetContract(t.Context(), versions["scans"]); err != nil || !reflect.DeepEqual(got, ct) {
+		t.Errorf("contract %+v, %v", got, err)
+	}
+	if _, err := c.GetContract(t.Context(), 1<<40); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unknown contract: err = %v", err)
+	}
 
 	for name, id := range map[string]int64{"a good load": before.ID, "an unknown load": 1 << 40} {
 		if _, err := c.Suspects(t.Context(), id); !errors.Is(err, ErrNotFound) {

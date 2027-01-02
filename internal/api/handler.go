@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/John41x/Forkline/internal/blame"
 	"github.com/John41x/Forkline/internal/catalog"
 	"github.com/John41x/Forkline/internal/contract"
 	"github.com/John41x/Forkline/internal/diff"
@@ -61,6 +62,7 @@ type Catalog interface {
 	Lineage(ctx context.Context) (map[string][]lineage.Input, error)
 	Deploy(ctx context.Context, product, branch, version string, columns []string) (catalog.Deployment, error)
 	ListDeployments(ctx context.Context, product string, limit int) ([]catalog.Deployment, error)
+	Verdict(ctx context.Context, loadID int64) ([]byte, error)
 }
 
 // Files finds the stored files.
@@ -93,6 +95,11 @@ type Promoter interface {
 	Promote(ctx context.Context, product, source string, sourceCommit, targetCommit int64, reason string) (catalog.Promotion, error)
 }
 
+// Tracer finds what caused a breach.
+type Tracer interface {
+	Trace(ctx context.Context, loadID int64) (blame.Verdict, error)
+}
+
 type handler struct {
 	catalog    Catalog
 	loader     Loader
@@ -100,11 +107,12 @@ type handler struct {
 	differ     Differ
 	promoter   Promoter
 	files      Files
+	tracer     Tracer
 }
 
 // Handler returns the control plane's routes and web console.
-func Handler(c Catalog, l Loader, q Quarantine, d Differ, p Promoter, files Files) http.Handler {
-	h := handler{catalog: c, loader: l, quarantine: q, differ: d, promoter: p, files: files}
+func Handler(c Catalog, l Loader, q Quarantine, d Differ, p Promoter, files Files, t Tracer) http.Handler {
+	h := handler{catalog: c, loader: l, quarantine: q, differ: d, promoter: p, files: files, tracer: t}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
@@ -118,6 +126,8 @@ func Handler(c Catalog, l Loader, q Quarantine, d Differ, p Promoter, files File
 	mux.HandleFunc("GET /v1/lineage", h.listLineage)
 	mux.HandleFunc("GET /v1/products/{product}/deployments", h.listDeployments)
 	mux.HandleFunc("POST /v1/products/{product}/deployments", h.deploy)
+	mux.HandleFunc("GET /v1/loads/{id}/blame", h.verdict)
+	mux.HandleFunc("POST /v1/loads/{id}/blame", h.trace)
 	mux.HandleFunc("GET /v1/products/{product}/diff", h.compareBranches)
 	mux.HandleFunc("GET /v1/products/{product}/drift", h.checkDrift)
 	mux.HandleFunc("GET /v1/products/{product}/promotion-plan", h.planPromotion)

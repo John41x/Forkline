@@ -48,7 +48,7 @@ func TestDeployments(t *testing.T) {
 	} {
 		f := &fakeCatalog{err: tt.err}
 		rec := httptest.NewRecorder()
-		Handler(f, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{}, nil).
+		Handler(f, &fakeLoader{}, &fakeQuarantine{}, &fakeDiffer{}, &fakePromoter{}, nil, nil).
 			ServeHTTP(rec, httptest.NewRequest(tt.method, tt.path, strings.NewReader(tt.body)))
 		if rec.Code != tt.want || !strings.Contains(rec.Body.String(), tt.text) || strings.Contains(rec.Body.String(), "10.0.0.5") {
 			t.Errorf("%s %s %s: %d %s, want %d", tt.method, tt.path, tt.body, rec.Code, rec.Body, tt.want)
